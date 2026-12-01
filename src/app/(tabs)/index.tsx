@@ -17,6 +17,7 @@ import { VelorHeader } from '@/components/VelorHeader';
 import { luxury } from '@/constants/theme';
 import { useReceiptLedgerRealtime } from '@/hooks/useReceiptLedgerRealtime';
 import { resolveMemberIdentity } from '@/lib/memberName';
+import { useWelcomeTitle } from '@/lib/welcomeSession';
 import { supabase } from '@/lib/supabase';
 import { useSupabaseSession } from '@/lib/use-session';
 import { groupService } from '@/services/GroupService';
@@ -196,7 +197,7 @@ export default function HomeScreen() {
     profileFullName,
     email: session?.user.email,
   });
-  const greetingTitle = identity.greetingName ? `Welcome back, ${identity.greetingName}` : 'Welcome back';
+  const greetingTitle = useWelcomeTitle(identity.greetingName, session?.user ?? null);
   const settingsName = identity.fullName ?? 'Account';
 
   const openAccount = () => {

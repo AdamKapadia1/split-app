@@ -1,6 +1,7 @@
 import { FunctionsFetchError, FunctionsHttpError, FunctionsRelayError } from '@supabase/supabase-js';
 
 import { supabase } from '@/lib/supabase';
+import { reconcileReceipt, validateRawReceiptExtraction } from '@/utils/receiptReconciler';
 import { reconcileScannedReceipt } from '@/utils/receiptReconciliation';
 
 const MAX_IMAGE_BASE64_CHARS = 6_800_000;
@@ -9,6 +10,7 @@ const SCAN_TIMEOUT_MS = 35_000;
 export type ScannedReceiptItem = {
   name: string;
   price: number;
+  quantity: number;
 };
 
 export type ScannedReceipt = {
@@ -70,7 +72,7 @@ export const VisionService = {
       throw await scanError(error, response);
     }
 
-    const receipt = normalizeReceipt(data?.receipt);
+    const receipt = normalizeReceipt(data?.receipt, (data as { extraction?: unknown } | null)?.extraction);
     if (!receipt) {
       throw new ReceiptScanError('UPSTREAM_ERROR', 'Could not read the line items. Please try again.');
     }
@@ -168,7 +170,7 @@ async function readBody(response: Response | undefined): Promise<ScanPayload | n
   }
 }
 
-function normalizeReceipt(value: unknown): ScannedReceipt | null {
+function normalizeReceipt(value: unknown, extractionValue?: unknown): ScannedReceipt | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const record = value as {
     merchant_name?: unknown;
@@ -182,16 +184,43 @@ function normalizeReceipt(value: unknown): ScannedReceipt | null {
     total?: unknown;
   };
 
+  const nestedExtraction = extractionValue
+    ?? (record as { extraction?: unknown }).extraction;
+  const extracted = validateRawReceiptExtraction(nestedExtraction);
+  if (extracted) {
+    const solved = reconcileReceipt(extracted);
+    const claimable = solved.items.filter((item) => item.split_mode !== 'complimentary' && item.line_total_pence > 0);
+    return {
+      merchant_name: solved.merchant_name,
+      website: typeof record.website === 'string' && record.website.trim() ? record.website.trim() : null,
+      items: claimable.map((item) => ({
+        name: item.item_name,
+        price: item.quantity > 0 && item.line_total_pence % item.quantity === 0
+          ? (item.line_total_pence / item.quantity) / 100
+          : item.line_total_pence / 100,
+        quantity: item.quantity > 0 && item.line_total_pence % item.quantity === 0 ? item.quantity : 1,
+      })),
+      subtotal: solved.claimable_subtotal_pence / 100,
+      tax: 0,
+      service: solved.service_charge_pence / 100,
+      total: solved.grand_total_pence / 100,
+    };
+  }
+
   const items = Array.isArray(record.items)
     ? record.items.flatMap((item) => {
         if (!item || typeof item !== 'object') return [];
-        const row = item as { name?: unknown; price?: unknown };
+        const row = item as { name?: unknown; price?: unknown; quantity?: unknown };
         const name = typeof row.name === 'string' ? row.name.trim() : '';
         if (!name) return [];
-        return [{ name, price: asMoney(row.price) }];
+        const quantity = typeof row.quantity === 'number' && Number.isFinite(row.quantity)
+          ? Math.max(1, Math.round(row.quantity))
+          : 1;
+        return [{ name, price: asMoney(row.price), quantity }];
       })
     : [];
 
+  const quantityByName = new Map(items.map((item) => [item.name, item.quantity]));
   const reconciled = reconcileScannedReceipt({
     items,
     subtotal: asMoney(record.subtotal),
@@ -203,7 +232,11 @@ function normalizeReceipt(value: unknown): ScannedReceipt | null {
   return {
     merchant_name: readMerchantName(record),
     website: typeof record.website === 'string' && record.website.trim() ? record.website.trim() : null,
-    items: reconciled.items,
+    items: reconciled.items.map((item) => ({
+      name: item.name,
+      price: item.price,
+      quantity: quantityByName.get(item.name) ?? 1,
+    })),
     subtotal: reconciled.subtotal,
     tax: reconciled.tax,
     service: reconciled.service,

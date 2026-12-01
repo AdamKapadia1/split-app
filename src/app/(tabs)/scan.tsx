@@ -273,7 +273,7 @@ export default function ScanScreen() {
             original_name: item.name,
             display_name: item.name,
             price: item.price,
-            quantity: 1,
+            quantity: item.quantity > 0 ? item.quantity : 1,
             is_tax_exempt: false,
           })),
         );

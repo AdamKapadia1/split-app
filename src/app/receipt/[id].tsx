@@ -1,4 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
+import * as Clipboard from 'expo-clipboard';
 import { Image } from 'expo-image';
 import * as Haptics from 'expo-haptics';
 import { Stack, useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
@@ -27,6 +28,7 @@ import type { Item, Receipt, Split } from '@/types/database.types';
 import { mapErrorToUserMessage, mapSettlementNudgeError } from '@/utils/errorMapper';
 import { logger } from '@/utils/logger';
 import { allocateByItems, extrasMinor, formatPence, toMinorUnits } from '@/utils/money';
+import { whatsAppUnclaimedSummary } from '@/utils/ledgerMath';
 import { parseGBPToPence, penceToPounds } from '@/utils/manualBill';
 import { receiptDiscrepancy, splitExtrasMinor } from '@/utils/receiptReconciliation';
 import { createTapId } from '@/utils/notifications';
@@ -76,7 +78,9 @@ const LedgerItem = memo(function LedgerItem({
         <View style={styles.itemIdentity}>
           {quantity > 1 ? (
             <View style={styles.quantityPill}>
-              <Text style={styles.quantityText}>{quantity}x</Text>
+              <Text style={styles.quantityText}>
+                {priceMinor % quantity === 0 ? `${quantity} × ${formatPence(priceMinor / quantity)}` : `${quantity}x`}
+              </Text>
             </View>
           ) : null}
           <Text style={styles.itemName} numberOfLines={2}>{item.display_name || item.original_name}</Text>
@@ -129,6 +133,8 @@ export default function ReceiptLedgerScreen() {
   const [viewerError, setViewerError] = useState<string | null>(null);
   const [viewerLoading, setViewerLoading] = useState(false);
   const [splitBasis, setSplitBasis] = useState<'items' | 'receipt'>('receipt');
+  const [tableHeadcount, setTableHeadcount] = useState(2);
+  const [serviceSplitMode, setServiceSplitMode] = useState<'proportional' | 'equal'>('proportional');
   const [adjustMode, setAdjustMode] = useState<'add' | 'edit' | null>(null);
   const [draftName, setDraftName] = useState('');
   const [draftPrice, setDraftPrice] = useState('');
@@ -871,6 +877,13 @@ export default function ReceiptLedgerScreen() {
             />
           </View>
         ) : null}
+        <View style={[styles.trustPill, discrepancy.matches ? styles.trustPillMatched : styles.trustPillReview]}>
+          <Text style={styles.trustPillText}>
+            {discrepancy.matches
+              ? `Matched to ${formatPence(receiptTotalMinor)} ✓`
+              : `${formatPence(Math.abs(discrepancy.differenceMinor))} difference — check highlighted row`}
+          </Text>
+        </View>
       </SafeAreaView>
 
       <ScrollView
@@ -888,6 +901,38 @@ export default function ReceiptLedgerScreen() {
           />
         )}
       >
+        <View style={styles.reviewCard}>
+          <Text style={styles.metaLabel}>People</Text>
+          <View style={styles.headcountRow}>
+            {[2, 3, 4, 5, 6, 7].map((count) => (
+              <Pressable
+                key={count}
+                accessibilityRole="button"
+                accessibilityState={{ selected: tableHeadcount === count }}
+                onPress={() => setTableHeadcount(count)}
+                style={[styles.headcountPill, tableHeadcount === count && styles.headcountPillOn]}
+              >
+                <Text style={styles.headcountText}>{count}</Text>
+              </Pressable>
+            ))}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityState={{ selected: tableHeadcount >= 8 }}
+              onPress={() => setTableHeadcount(Math.max(8, members.length || 8))}
+              style={[styles.headcountPill, tableHeadcount >= 8 && styles.headcountPillOn]}
+            >
+              <Text style={styles.headcountText}>8+</Text>
+            </Pressable>
+          </View>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => setServiceSplitMode((mode) => (mode === 'proportional' ? 'equal' : 'proportional'))}
+          >
+            <Text style={styles.metaLabel}>
+              {`Service charge — auto-split ${serviceSplitMode === 'equal' ? 'equally' : 'proportionally'}`}
+            </Text>
+          </Pressable>
+        </View>
         <GlossyButton
           variant="iris"
           icon="share-outline"
@@ -1206,9 +1251,20 @@ export default function ReceiptLedgerScreen() {
         </BrushedHeroCard>
       </ScrollView>
 
-      <SafeAreaView edges={['bottom']} style={styles.bottomBar}>
+      <View style={[styles.bottomBar, { paddingBottom: Math.max(insets.bottom, 12) }]}>
         {saveError ? <Text style={styles.barError}>{saveError}</Text> : null}
-        {viewerIsHost && hostMode !== 'settled' ? (
+        {viewerIsHost && hostMode === 'confirm-none' ? (
+          <GlossyButton
+            variant="glass"
+            label={hostActionLabel}
+            accessibilityLabel={hostActionLabel}
+            loading={confirming}
+            disabled={confirming}
+            onPress={() => { void confirmHostItems(); }}
+            style={styles.cta}
+          />
+        ) : null}
+        {viewerIsHost && (hostMode === 'confirm' || hostMode === 'update') ? (
           <GlossyButton
             variant="iris"
             label={hostActionLabel}
@@ -1221,7 +1277,7 @@ export default function ReceiptLedgerScreen() {
         ) : null}
         {isGroup ? (
           <GlossyButton
-            variant={!blocked && !saved ? 'iris' : 'glass'}
+            variant="glass"
             label={saveLabel}
             labelColor={blocked ? theme.colors.warning : saved ? theme.colors.positive : undefined}
             loading={saving}
@@ -1233,24 +1289,40 @@ export default function ReceiptLedgerScreen() {
             }}
             style={styles.cta}
           />
-        ) : (
-          <GlossyButton
-            variant="iris"
-            label="Continue to Split"
-            onPress={() => router.push({ pathname: '/split', params: { id: receiptId } })}
-            style={styles.cta}
-          />
-        )}
-        {isGroup ? (
+        ) : null}
+        {items.length === 0 ? (
+          <Text style={styles.continueHelper}>Add at least one item before splitting.</Text>
+        ) : null}
+        <GlossyButton
+          variant={viewerIsHost && (hostMode === 'confirm' || hostMode === 'update') ? 'glass' : 'iris'}
+          label="Continue to Split"
+          disabled={items.length === 0}
+          onPress={() => {
+            if (!receiptId || items.length === 0) return;
+            router.push({ pathname: '/split', params: { id: receiptId } });
+          }}
+          style={styles.cta}
+        />
+        {viewerIsHost && isGroup ? (
           <Pressable
             accessibilityRole="button"
-            onPress={() => router.push({ pathname: '/split', params: { id: receiptId } })}
+            accessibilityLabel="Nudge group"
+            onPress={() => {
+              const openItems = items
+                .filter((item) => (claims[item.id] ?? []).length === 0)
+                .map((item) => item.display_name || item.original_name);
+              const message = whatsAppUnclaimedSummary(merchantName, openItems);
+              void Clipboard.setStringAsync(message);
+              void Share.share({ message });
+            }}
             style={styles.continueLink}
           >
-            <Text style={styles.continueLinkText}>Continue to Split</Text>
+            <Text style={styles.continueLinkText}>
+              {`Nudge group · ${formatPence(assignedMinor)} / ${formatPence(lineTotalMinor)} claimed`}
+            </Text>
           </Pressable>
         ) : null}
-      </SafeAreaView>
+      </View>
       <Modal
         visible={viewerOpen}
         animationType="fade"
@@ -1667,14 +1739,46 @@ const styles = StyleSheet.create({
   },
   grandLabel: { fontSize: 15, lineHeight: 20, fontWeight: '700', color: theme.colors.textPrimary },
   unassignedLabel: { fontSize: 13, lineHeight: 18, fontWeight: '600', color: theme.colors.warning },
+  trustPill: {
+    alignSelf: 'flex-start',
+    marginHorizontal: 16,
+    marginBottom: 8,
+    borderRadius: 999,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderWidth: 1,
+  },
+  trustPillMatched: {
+    backgroundColor: 'rgba(52, 211, 153, 0.12)',
+    borderColor: 'rgba(52, 211, 153, 0.45)',
+  },
+  trustPillReview: {
+    backgroundColor: 'rgba(251, 191, 36, 0.12)',
+    borderColor: 'rgba(251, 191, 36, 0.5)',
+  },
+  trustPillText: { color: theme.colors.textPrimary, fontSize: 12, fontWeight: '700' },
   bottomBar: {
     backgroundColor: 'rgba(5, 6, 11, 0.92)',
     borderTopWidth: StyleSheet.hairlineWidth,
     borderTopColor: theme.colors.border,
     paddingHorizontal: 16,
     paddingTop: 12,
-    paddingBottom: 8,
+    gap: 12,
   },
+  continueHelper: { color: theme.colors.textSecondary, fontSize: 13, lineHeight: 18 },
+  reviewCard: { marginHorizontal: 16, marginBottom: 12, gap: 8 },
+  headcountRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  headcountPill: {
+    minWidth: 36,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: theme.colors.border,
+    alignItems: 'center',
+  },
+  headcountPillOn: { borderColor: theme.colors.accent, backgroundColor: theme.colors.accentSubtle },
+  headcountText: { color: theme.colors.textPrimary, fontSize: 13, fontWeight: '700' },
   barError: { color: theme.colors.danger, fontSize: 13, lineHeight: 18, marginBottom: 8 },
   cta: { marginTop: 0 },
   ctaReady: { backgroundColor: theme.colors.accent },

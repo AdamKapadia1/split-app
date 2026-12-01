@@ -9,7 +9,7 @@ const HOURLY_LIMIT = 10;
 const DAILY_LIMIT = 30;
 
 const RECEIPT_SYSTEM_PROMPT =
-  'You are a raw data extraction API. Return ONLY a valid JSON object. Do not include markdown. All prices and totals are raw floats such as 3.80, with no currency symbols. Read the receipt strictly from top to bottom. The first purchasable line directly under the header, date, table, or server block MUST be included. Example order: header metadata, then "1 Latte" 3.80, then "2 Cappuccino" 7.60. Never skip that first item, and keep every product line in printed order. Items are only products. Do not put footer labels in items: SubTotal, SubTotal Net, Net, VAT, Tax, Standard, Standard VAT, Service, Service Charge, Tip, Total, Cash, Card, or Change. subtotal is the sum of the product line prices only. tax is the VAT amount printed beside Standard or VAT. It is metadata: if the product prices already include VAT, do not add that VAT again, and do not use the VAT figure as total. total is the final amount payable. It is never SubTotal Net and never the VAT line by itself. merchant_name comes from the logo, header, or footer. Clean it into a readable name, for example "TESCO STORES 2314" becomes "Tesco". Return null only when no business name is visible. Schema: { "merchant_name": string | null, "website": string | null, "items": [{ "name": "string", "price": number }], "subtotal": number, "tax": number, "total": number }';
+  'You are a raw data extraction API for UK hospitality receipts. Return ONLY JSON. Do not include markdown. UK menu prices are VAT-inclusive. Read top to bottom and keep the first purchasable line under the header. Every line_items entry must put raw_line (verbatim till text) immediately before the numeric fields. Money fields are integer pence, never floats: £24.00 is 2400. Order the object keys as merchant_name, currency, line_items, printed_subtotal_pence, printed_service_charge_pence, printed_discount_pence, printed_grand_total_pence. line_items come before the printed totals. Categories: food_drink, service_charge, discount, complimentary, vat_info. Classify VAT, Net, Gross, SubTotal Net, and tax-summary lines as vat_info so they are not claimable. True quantities (4 Guinness, 4x Guinness, Guinness x4, 4 @ 6.00) use printed_qty greater than 1 and is_portion_number false. Portion or size numbers (6 Chicken Wings, 8oz Sirloin, 175ml Merlot, 250ml Prosecco, 12" Margherita, 3 Scoop Gelato) use printed_qty 1 and is_portion_number true. £0.00 rows such as Tap Water, Birthday Cake, and modifiers such as No Onions are complimentary. printed_discount_pence is a positive magnitude. currency is GBP, EUR, or USD. Also include the legacy keys items, subtotal, tax, and total in pounds so older clients keep working: items are food and drink only, price is the line total in pounds, subtotal and total are pounds, tax is the printed VAT amount and must not be added again when prices are VAT-inclusive.';
 
 const MEDIA_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 
@@ -34,10 +34,12 @@ type AuditStatus = 'success' | 'rate_limited' | 'invalid_payload' | 'upstream_er
 type ScannedReceipt = {
   merchant_name: string | null;
   website: string | null;
-  items: { name: string; price: number }[];
+  items: { name: string; price: number; quantity?: number }[];
   subtotal: number;
   tax: number;
+  service?: number;
   total: number;
+  extraction?: unknown;
 };
 
 Deno.serve(async (req) => {
@@ -147,7 +149,7 @@ Deno.serve(async (req) => {
       },
       body: JSON.stringify({
         model: MODEL,
-        max_tokens: 1000,
+        max_tokens: 2500,
         thinking: { type: 'between_tools' },
         system: RECEIPT_SYSTEM_PROMPT,
         messages: [
@@ -340,28 +342,65 @@ function parseModelReceipt(body: unknown): ScannedReceipt | null {
       restaurant_name?: unknown;
       website?: unknown;
       items?: unknown;
+      line_items?: unknown;
       subtotal?: unknown;
       tax?: unknown;
       total?: unknown;
+      printed_subtotal_pence?: unknown;
+      printed_service_charge_pence?: unknown;
+      printed_discount_pence?: unknown;
+      printed_grand_total_pence?: unknown;
+      currency?: unknown;
     };
 
-    const items = Array.isArray(parsed.items)
-      ? parsed.items.flatMap((item) => {
+    const fromLines = Array.isArray(parsed.line_items)
+      ? parsed.line_items.flatMap((item) => {
           if (!item || typeof item !== 'object') return [];
-          const record = item as { name?: unknown; price?: unknown };
-          const name = typeof record.name === 'string' ? record.name.trim() : '';
-          if (!name) return [];
-          return [{ name, price: asMoney(record.price) }];
+          const record = item as {
+            item_name?: unknown;
+            printed_line_total_pence?: unknown;
+            printed_qty?: unknown;
+            category?: unknown;
+          };
+          const name = typeof record.item_name === 'string' ? record.item_name.trim() : '';
+          const category = typeof record.category === 'string' ? record.category : '';
+          if (!name || category === 'vat_info' || category === 'service_charge' || category === 'discount') return [];
+          const pence = typeof record.printed_line_total_pence === 'number' ? record.printed_line_total_pence : Number.NaN;
+          if (!Number.isFinite(pence)) return [];
+          const quantity = typeof record.printed_qty === 'number' && Number.isInteger(record.printed_qty)
+            ? Math.max(1, record.printed_qty)
+            : 1;
+          return [{ name, price: Math.round(pence) / 100, quantity }];
         })
       : [];
+
+    const legacyItems = Array.isArray(parsed.items)
+      ? parsed.items.flatMap((item) => {
+          if (!item || typeof item !== 'object') return [];
+          const record = item as { name?: unknown; price?: unknown; quantity?: unknown };
+          const name = typeof record.name === 'string' ? record.name.trim() : '';
+          if (!name) return [];
+          const quantity = typeof record.quantity === 'number' && Number.isFinite(record.quantity)
+            ? Math.max(1, Math.round(record.quantity))
+            : 1;
+          return [{ name, price: asMoney(record.price), quantity }];
+        })
+      : [];
+
+    const items = fromLines.length > 0 ? fromLines : legacyItems;
+    const grandPence = typeof parsed.printed_grand_total_pence === 'number' ? parsed.printed_grand_total_pence : null;
+    const subtotalPence = typeof parsed.printed_subtotal_pence === 'number' ? parsed.printed_subtotal_pence : null;
+    const servicePence = typeof parsed.printed_service_charge_pence === 'number' ? parsed.printed_service_charge_pence : 0;
 
     return {
       merchant_name: readMerchantName(parsed),
       website: typeof parsed.website === 'string' && parsed.website.trim() ? parsed.website.trim() : null,
       items,
-      subtotal: asMoney(parsed.subtotal),
+      subtotal: subtotalPence == null ? asMoney(parsed.subtotal) : Math.round(subtotalPence) / 100,
       tax: asMoney(parsed.tax),
-      total: asMoney(parsed.total),
+      service: servicePence > 0 ? Math.round(servicePence) / 100 : undefined,
+      total: grandPence == null ? asMoney(parsed.total) : Math.round(grandPence) / 100,
+      extraction: Array.isArray(parsed.line_items) ? parsed : undefined,
     };
   } catch {
     return null;

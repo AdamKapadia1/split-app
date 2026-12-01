@@ -16,6 +16,7 @@ import { SnapPressable, useSnapScale } from '@/lib/use-snap-scale';
 import { groupService, type GroupMemberProfile } from '@/services/GroupService';
 import { receiptService } from '@/services/ReceiptService';
 import type { Item, Receipt, Split } from '@/types/database.types';
+import { allocateBillAdjustmentPence } from '@/utils/ledgerMath';
 import { allocateByItems, extrasMinor, formatPence, toMinorUnits } from '@/utils/money';
 import { mapErrorToUserMessage } from '@/utils/errorMapper';
 import { logger } from '@/utils/logger';
@@ -360,6 +361,27 @@ export default function SplitScreen() {
   );
   const unassigned = isGroup ? items.reduce((sum, item) => ((claims[item.id] ?? []).length === 0 ? sum + lineMinor(item) : sum), 0) : 0;
   const taxIncluded = isGroup && receiptExtrasMinor(items, receipt) === 0 && Number(receipt.tax_amount || 0) > 0;
+  const selectedItemsPence = selected
+    ? items.reduce((sum, item) => {
+        const claimants = claims[item.id] ?? [];
+        if (!claimants.includes(selected.id) || claimants.length === 0) return sum;
+        return sum + Math.floor(lineMinor(item) / claimants.length);
+      }, 0)
+    : 0;
+  const claimedSubtotalPence = items.reduce((sum, item) => {
+    const claimants = claims[item.id] ?? [];
+    return claimants.length > 0 ? sum + lineMinor(item) : sum;
+  }, 0);
+  const selectedServicePence = selected && claimedSubtotalPence > 0
+    ? allocateBillAdjustmentPence({
+        serviceChargePence: toMinorUnits(Number(receipt.service_charge || 0)),
+        discountPence: 0,
+        claimableSubtotalPence: claimedSubtotalPence,
+        previouslyClaimedSubtotalPence: 0,
+        previouslyAllocatedAdjustmentPence: 0,
+        newClaimSubtotalPence: selectedItemsPence,
+      })
+    : 0;
 
   return (
     <NightScreen>
@@ -445,6 +467,11 @@ export default function SplitScreen() {
             <View style={styles.compactShareColumn}>
               <Text style={styles.compactShareLabel}>{selected ? `${selected.name}'s Share` : 'Share'}</Text>
               <Text style={styles.compactShareValue}>{selected ? shareLabel(selected.id) : money(0)}</Text>
+              {selected ? (
+                <Text style={styles.compactShareLabel}>
+                  {`Service ${formatPence(selectedServicePence)} · Total ${formatPence(selectedItemsPence + selectedServicePence)}`}
+                </Text>
+              ) : null}
             </View>
 
             <TouchableOpacity
