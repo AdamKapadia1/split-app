@@ -2,6 +2,14 @@ import type { PostgrestError } from '@supabase/supabase-js';
 import type { CountryCode } from 'libphonenumber-js';
 
 import { supabase } from '@/lib/supabase';
+import {
+  inviteFailureMessage,
+  isExpectedInviteFailure,
+  isValidInviteEmail,
+  normalizeInviteEmail,
+  parseGroupInviteRpc,
+  type InviteMemberPayload,
+} from '@/utils/groupInvite';
 import { logger } from '@/utils/logger';
 import { toE164 } from '@/utils/phone';
 import {
@@ -55,7 +63,7 @@ export type MemberGroup = {
   name: string;
 };
 
-export type GroupServiceCode = 'INVALID_PHONE' | 'NOT_FOUND' | 'ALREADY_MEMBER' | 'PERMISSION_DENIED' | 'NETWORK_ERROR';
+export type GroupServiceCode = 'INVALID_PHONE' | 'INVALID_EMAIL' | 'NOT_FOUND' | 'ALREADY_MEMBER' | 'PERMISSION_DENIED' | 'NETWORK_ERROR';
 
 type ProfileRow = {
   id?: string;
@@ -136,6 +144,33 @@ class GroupService {
       return memberFromRpc(added.data, e164);
     } catch (error) {
       throw asGroupError(error);
+    }
+  }
+
+  async inviteMemberByEmail(groupId: string, rawEmail: string): Promise<GroupMemberProfile> {
+    const email = normalizeInviteEmail(rawEmail);
+    if (!isValidInviteEmail(email)) {
+      throw new GroupServiceError('INVALID_EMAIL', inviteFailureMessage('invalid_email'));
+    }
+
+    try {
+      const client = requireClient();
+      const added = await client.rpc('add_group_member_by_email', {
+        p_group_id: groupId,
+        p_email: email,
+      });
+      if (added.error) throw added.error;
+      const parsed = parseGroupInviteRpc(added.data);
+      if (!parsed.ok) {
+        if (!isExpectedInviteFailure(parsed.status)) {
+          throw new Error('Could not add this member.');
+        }
+        throw new GroupServiceError(inviteCode(parsed.status), inviteFailureMessage(parsed.status));
+      }
+      return memberFromInvite(parsed.member);
+    } catch (error) {
+      if (error instanceof GroupServiceError) throw error;
+      throw asGroupError(error, 'inviteMemberByEmail');
     }
   }
 
@@ -381,10 +416,14 @@ function isMissingColumn(error: unknown) {
   return code === '42703' || code === 'PGRST204';
 }
 
-function asGroupError(error: unknown): GroupServiceError {
+function asGroupError(error: unknown, operation = 'unspecified'): GroupServiceError {
   if (error instanceof GroupServiceError) return error;
 
-  logger.error('GroupService', { code: postgresCode(error) || 'REQUEST_FAILED' });
+  logger.error('GroupService', {
+    operation,
+    code: postgresCode(error) || 'REQUEST_FAILED',
+    error,
+  });
 
   const code = postgresCode(error);
   if (code === 'P0002') return new GroupServiceError('NOT_FOUND', 'No account found for that phone number.');
@@ -421,6 +460,28 @@ function firstRecord(value: unknown): MemberRow | null {
     if (profile) return profile;
   }
   return record;
+}
+
+function inviteCode(status: 'invalid_email' | 'not_found' | 'already_member' | 'not_authorized'): GroupServiceCode {
+  if (status === 'invalid_email') return 'INVALID_EMAIL';
+  if (status === 'not_found') return 'NOT_FOUND';
+  if (status === 'already_member') return 'ALREADY_MEMBER';
+  return 'PERMISSION_DENIED';
+}
+
+function memberFromInvite(member: InviteMemberPayload): GroupMemberProfile {
+  return toMember(
+    {
+      email: member.email,
+      phone: member.phone,
+      full_name: member.fullName,
+      avatar_url: member.avatarUrl,
+      payment_link: member.paymentLink,
+    },
+    member.userId,
+    member.role,
+    member.joinedAt,
+  );
 }
 
 function memberFromRpc(data: unknown, phone: string): GroupMemberProfile {
