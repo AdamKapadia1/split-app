@@ -33,6 +33,25 @@ export function getReceiptFooterState(input: {
   confirmAmountLabel: string;
   adjustmentPreview?: string | null;
   viewerIsHost?: boolean;
+  needsReview?: boolean;
+}): ReceiptFooterState {
+  const state = footerForOpenBill(input);
+  if (!input.needsReview || input.settled) return state;
+  const buttons = state.buttons.filter((button) => button.id !== 'share');
+  if (!buttons.some((button) => button.role === 'primary')) {
+    return { buttons: [{ id: 'assign', label: 'Assign Items', role: 'primary' }], adjustmentPreview: null };
+  }
+  return { ...state, buttons };
+}
+
+function footerForOpenBill(input: {
+  settled: boolean;
+  selectedCount: number;
+  hasUnconfirmedChanges: boolean;
+  shareLinkShared: boolean;
+  confirmAmountLabel: string;
+  adjustmentPreview?: string | null;
+  viewerIsHost?: boolean;
 }): ReceiptFooterState {
   if (input.settled) {
     return {

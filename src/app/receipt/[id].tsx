@@ -25,6 +25,7 @@ import type { Item, Receipt, Split } from '@/types/database.types';
 import { mapErrorToUserMessage, mapSettlementNudgeError } from '@/utils/errorMapper';
 import { logger } from '@/utils/logger';
 import { formatPence, toMinorUnits } from '@/utils/money';
+import { allocateUnitMinor, canSettleBill, vatIncludedCaption } from '@/utils/receiptLedger';
 import { parseGBPToPence, penceToPounds } from '@/utils/manualBill';
 import { receiptDiscrepancy } from '@/utils/receiptReconciliation';
 import {
@@ -81,7 +82,12 @@ const LedgerItem = memo(function LedgerItem({
       <View style={styles.itemTop}>
         <View style={styles.itemIdentity}>
           <Text style={styles.quantityText}>{`${Math.max(1, quantity)}×`}</Text>
-          <Text style={styles.itemName} numberOfLines={2}>{item.display_name || item.original_name}</Text>
+          <View style={styles.itemNameBlock}>
+            <Text style={styles.itemName} numberOfLines={2}>{item.display_name || item.original_name}</Text>
+            {quantity > 1 ? (
+              <Text style={styles.eachText}>{`${formatPence(allocateUnitMinor(priceMinor, quantity)[0])} each`}</Text>
+            ) : null}
+          </View>
         </View>
         <MoneyText amountMinor={priceMinor} size="md" color={theme.colors.textPrimary} />
       </View>
@@ -474,6 +480,10 @@ export default function ReceiptLedgerScreen() {
 
   async function shareSplit() {
     if (!receiptData || sharing) return;
+    if (receiptData.receipt.reconciliation_status === 'NEEDS_HOST_REVIEW' || (receiptData.receipt.variance_pence ?? 0) !== 0) {
+      setShareError('Check the total before sharing this bill.');
+      return;
+    }
     setSharing(true);
     setShareError(null);
     try {
@@ -683,8 +693,9 @@ export default function ReceiptLedgerScreen() {
     confirmAmountLabel: formatPence(hostMode === 'update' ? splitLedger.hostPendingPreviewPence : splitLedger.hostConfirmedPence),
     adjustmentPreview,
     viewerIsHost,
+    needsReview,
   });
-  const showHeroShare = !headerSettled && !footerState.buttons.some((button) => button.id === 'share');
+  const showHeroShare = !needsReview && !headerSettled && !footerState.buttons.some((button) => button.id === 'share');
   const tableHeadcount = typeof receipt.table_headcount === 'number' && receipt.table_headcount >= 1 ? receipt.table_headcount : 2;
   const serviceSplitMode = receipt.service_split_mode === 'equal' ? 'equal' : 'proportional';
   const showTableChip = items.some((item) => item.split_mode === 'table_shared') || serviceSplitMode === 'equal';
@@ -749,6 +760,28 @@ export default function ReceiptLedgerScreen() {
 
   function askMarkSettled() {
     if (togglingSettled) return;
+    const printedMinor = receipt.grand_total_pence ?? receiptTotalMinor;
+    const claimedMinor = items.reduce((sum, item) => {
+      const line = item.line_total_pence ?? lineMinor(item);
+      const taken = (claims[item.id] ?? []).length > 0 || selectedItemIds.has(item.id);
+      return taken ? sum + line : sum;
+    }, 0);
+    const participantRows = liveParticipants.map((person) => ({
+      owedMinor: person.amountOwedPence,
+      paidMinor: person.isHost || person.isPaid ? person.amountOwedPence : 0,
+    }));
+    const assignedMinor = participantRows.length > 0
+      ? participantRows.reduce((sum, person) => sum + person.owedMinor, 0)
+      : claimedMinor;
+    const gate = canSettleBill({
+      printedTotalMinor: printedMinor,
+      assignedMinor,
+      participants: participantRows,
+    });
+    if (!gate.ok) {
+      Alert.alert('Cannot settle yet', gate.reason ?? 'Check the remaining balance.');
+      return;
+    }
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     const sharedGroup = Boolean(receipt.group_id) && members.length > 1;
     Alert.alert(
@@ -794,7 +827,22 @@ export default function ReceiptLedgerScreen() {
         current ? { ...current, receipt: { ...current.receipt, settled_at: updated.settled_at, settled_by: updated.settled_by, status: updated.status } } : current
       ));
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      if (settled) router.back();
+      if (settled) {
+        const printedMinor = receipt.grand_total_pence ?? toMinorUnits(Number(receipt.total_amount || 0));
+        try {
+          router.dismissAll();
+        } catch {
+          // Already on the first screen.
+        }
+        router.replace({
+          pathname: '/(tabs)',
+          params: {
+            settledNotice: '1',
+            settledMerchant: merchantName,
+            settledMinor: String(printedMinor),
+          },
+        });
+      }
     } catch (error) {
       setReceiptData((current) => (current ? { ...current, receipt: previous } : current));
       logger.error('receipt', { code: 'ARCHIVE_FAILED' });
@@ -817,7 +865,20 @@ export default function ReceiptLedgerScreen() {
           </Pressable>
           <View style={styles.headerCenter}>
             <Text style={styles.headerTitle} numberOfLines={1}>{merchantName}</Text>
-            <Text style={styles.headerDate} numberOfLines={1}>{receiptDate}</Text>
+            {receipt.date_confidence === 'PARTIAL_OCCLUDED' ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Check date"
+                onPress={() => Alert.alert('Check date', 'The date on this receipt was covered. Confirm it on the paper bill.')}
+              >
+                <Text style={styles.checkDate}>Check date</Text>
+              </Pressable>
+            ) : (
+              <Text style={styles.headerDate} numberOfLines={1}>
+                {receipt.date_confidence === 'FULL' && receipt.scanned_on ? formatIsoDate(receipt.scanned_on) : receiptDate}
+              </Text>
+            )}
+            {headerSettled ? <Text style={styles.readOnly}>Settled · read only</Text> : null}
           </View>
           <Pressable
             accessibilityRole="button"
@@ -992,7 +1053,7 @@ export default function ReceiptLedgerScreen() {
                 {index > 0 ? <View style={styles.itemDivider} /> : null}
                 <LedgerItem
                   item={item}
-                  priceMinor={lineMinor(item)}
+                  priceMinor={item.line_total_pence ?? lineMinor(item)}
                   highlighted={highlighted}
                   assignees={[...assigned, ...guests]}
                   activeMemberId={activeMemberId}
@@ -1001,6 +1062,15 @@ export default function ReceiptLedgerScreen() {
               </View>
             );
           })}
+          {servicePence > 0 ? (
+            <>
+              <View style={styles.itemDivider} />
+              <View style={styles.serviceRow}>
+                <Text style={styles.itemName}>Service charge</Text>
+                <Text style={styles.serviceAmount}>{formatPence(servicePence)}</Text>
+              </View>
+            </>
+          ) : null}
         </View>
 
         {liveParticipants.length > 0 ? (
@@ -1057,6 +1127,11 @@ export default function ReceiptLedgerScreen() {
             </View>
           ))}
           <Text style={styles.breakdownCaption}>{breakdownCaption(reconciliationStatus)}</Text>
+          {vatIncludedCaption(receipt.informational_vat_pence ?? 0, receipt.tax_amount ? toMinorUnits(Number(receipt.tax_amount)) : 0) ? (
+            <Text style={styles.vatCaption}>
+              {vatIncludedCaption(receipt.informational_vat_pence ?? 0, toMinorUnits(Number(receipt.tax_amount || 0)))}
+            </Text>
+          ) : null}
         </View>
       </ScrollView>
 
@@ -1245,6 +1320,17 @@ export default function ReceiptLedgerScreen() {
   );
 }
 
+function formatIsoDate(iso: string): string {
+  const [year, month, day] = iso.split('-').map((part) => Number(part));
+  if (!year || !month || !day) return iso;
+  return new Date(Date.UTC(year, month - 1, day)).toLocaleDateString('en-GB', {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'UTC',
+  });
+}
+
 function preferredMemberId(receipt: Receipt, roster: GroupMemberProfile[]) {
   const preferred = receipt.paid_by ?? receipt.host_id;
   if (roster.some((member) => member.userId === preferred)) return preferred;
@@ -1279,6 +1365,13 @@ const styles = StyleSheet.create({
   headerCenter: { flex: 1, minWidth: 0, marginHorizontal: 12 },
   headerTitle: { fontSize: 16, lineHeight: 20, fontWeight: '600', color: theme.colors.textPrimary },
   headerDate: { marginTop: 1, fontSize: 12, lineHeight: 16, color: theme.colors.textMuted },
+  checkDate: { marginTop: 1, fontSize: 12, lineHeight: 16, color: theme.colors.warning, fontWeight: '700' },
+  readOnly: { marginTop: 2, fontSize: 11, lineHeight: 14, color: theme.colors.textMuted, fontWeight: '600' },
+  itemNameBlock: { flex: 1, minWidth: 0 },
+  eachText: { marginTop: 2, color: theme.colors.textMuted, fontSize: 12, fontVariant: ['tabular-nums'] },
+  serviceRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 16, paddingVertical: 14 },
+  serviceAmount: { color: theme.colors.textPrimary, fontSize: 15, fontWeight: '700', fontVariant: ['tabular-nums'] },
+  vatCaption: { color: theme.colors.textMuted, fontSize: 12, paddingHorizontal: 16, paddingBottom: 14 },
   headerTrail: { alignItems: 'flex-end', gap: 6 },
   hostSettled: {
     borderRadius: theme.radius.lg,

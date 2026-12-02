@@ -12,6 +12,10 @@ import {
   vatIncludedCaption,
 } from '../receiptLedger';
 
+// The app tsconfig has no Node types; a typed require keeps tsc happy.
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const fs = require('fs') as { readFileSync: (path: string, encoding: 'utf8') => string };
+
 const tests: { name: string; run: () => void }[] = [];
 
 function it(name: string, run: () => void) {
@@ -127,6 +131,13 @@ it('closes participant pennies with largest remainder and enforces INV-3 and INV
     assignedMinor: 1000,
     participants: [{ owedMinor: 400, paidMinor: 300 }],
   }).reason, 'Everyone needs to pay their exact share first.');
+});
+
+it('resets settlement navigation to the home stack', () => {
+  const screen = fs.readFileSync(`${process.cwd()}/src/app/receipt/[id].tsx`, 'utf8');
+  assertTrue(screen.includes('router.dismissAll()'), 'dismiss the stack');
+  assertTrue(screen.includes("pathname: '/(tabs)'"), 'replace with home');
+  assertTrue(!screen.includes('if (settled) router.back()'), 'back swipe must not return to the bill');
 });
 
 it('never turns a covered date into today', () => {
