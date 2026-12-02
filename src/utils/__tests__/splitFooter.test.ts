@@ -171,7 +171,7 @@ it('wires the assign screen pills, footer, and keyboard modal to the same ledger
   assertTrue(split.includes('footerCanSettle'), 'settle stays gated');
   assertTrue(split.includes('canSettleBill'), 'settle rechecks the paid shares');
   assertTrue(split.includes("behavior={Platform.OS === 'ios' ? 'padding' : 'height'}"), 'keyboard avoidance is platform-specific');
-  assertTrue(split.includes('keyboardVerticalOffset={Platform.OS === \'ios\' ? insets.top : 0}'), 'iOS keyboard offset uses the safe area');
+  assertTrue(split.includes('keyboardVerticalOffset={0}'), 'the add-person modal does not add a second top offset');
   assertTrue(split.includes('keyboardShouldPersistTaps="handled"'), 'taps reach Add and Cancel');
   assertTrue(split.includes('returnKeyType="done"'), 'return submits the name');
   assertTrue(split.includes('Keyboard.dismiss'), 'submit and cancel dismiss the keyboard');

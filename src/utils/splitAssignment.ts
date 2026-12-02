@@ -42,18 +42,44 @@ export function remainingCapacityLabel(input: {
   }
   if (input.mode === 'units') {
     const totalUnits = Math.max(1, input.quantity);
-    const left = Math.floor(Math.max(0, total - claimed) / TICKS_PER_UNIT);
-    if (left <= 0) {
+    const remainingTicks = Math.max(0, total - claimed);
+    const wholeLeft = Math.floor(remainingTicks / TICKS_PER_UNIT);
+    if (wholeLeft <= 0) {
+      if (remainingTicks > 0) return 'Split';
       const name = input.claimantName?.trim();
       return name ? `Claimed by ${name}` : 'Fully claimed';
     }
-    return `${left} of ${totalUnits} left`;
+    return `${wholeLeft} of ${totalUnits} left`;
   }
   if (claimed === 0) return '1 left';
   return 'Split';
 }
 
+/** Whole units already claimed. A leftover fraction stays out of this count. */
 export function unitCountForTicks(ticks: number): number {
-  if (ticks <= 0) return 0;
-  return Math.max(0, Math.round(ticks / TICKS_PER_UNIT));
+  if (!Number.isFinite(ticks) || ticks <= 0) return 0;
+  return Math.floor(ticks / TICKS_PER_UNIT);
+}
+
+/** Stepper text. A half unit reads `1/2`, never `0` or `1`. */
+export function unitStepperLabel(ticks: number): string {
+  if (!Number.isFinite(ticks) || ticks <= 0) return '0';
+  const whole = Math.floor(ticks / TICKS_PER_UNIT);
+  const remainder = ticks - whole * TICKS_PER_UNIT;
+  if (remainder === 0) return String(whole);
+  const fraction = fractionLabel(remainder);
+  if (!fraction) return whole > 0 ? `${whole}+` : 'Split';
+  return whole > 0 ? `${whole} ${fraction}` : fraction;
+}
+
+function fractionLabel(remainder: number): string | null {
+  const half = TICKS_PER_UNIT / 2;
+  const third = TICKS_PER_UNIT / 3;
+  const quarter = TICKS_PER_UNIT / 4;
+  if (remainder === half) return '1/2';
+  if (remainder === third * 2) return '2/3';
+  if (remainder === third) return '1/3';
+  if (remainder === quarter * 3) return '3/4';
+  if (remainder === quarter) return '1/4';
+  return null;
 }

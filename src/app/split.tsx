@@ -19,21 +19,13 @@ import { allocateByItems, extrasMinor, formatPence, toMinorUnits } from '@/utils
 import { canSettleBill, type ServiceAssignment } from '@/utils/receiptLedger';
 import { participantShareLabel } from '@/utils/receiptViewModel';
 import { footerCanSettle, participantSharePaid, splitFooterCta, splitParticipantTotals } from '@/utils/splitFooter';
-import { itemLinePence, itemSplitMode, itemTotalTicks, remainingCapacityLabel, unitCountForTicks } from '@/utils/splitAssignment';
-import { defaultServicePartySize, hamiltonSeatShares, resolveStoredServiceMode, type TableSeat } from '@/utils/tableService';
+import { itemLinePence, itemSplitMode, itemTotalTicks, remainingCapacityLabel, unitStepperLabel } from '@/utils/splitAssignment';
+import { claimGuestsFromClaims, mergeSplitRoster, serviceSeatFor, type ShareSeat, type SplitPerson } from '@/utils/splitRoster';
+import { hamiltonSeatShares, initialServiceSelection, tablePartySizeOnSelect } from '@/utils/tableService';
 
 const COLORS = [theme.colors.accent, '#C084FC', '#22D3EE', theme.colors.positive, '#F472B6', theme.colors.warning];
 
-type Participant = {
-  key: string;
-  userId: string | null;
-  guestSessionId: string | null;
-  name: string;
-  fullName: string;
-  initial: string;
-  color: string;
-  isYou: boolean;
-};
+type Participant = SplitPerson;
 
 type GuestDraft = {
   guestSessionId: string;
@@ -54,13 +46,6 @@ function markedShareTotal(
 
 function firstParam(value: string | string[] | undefined) {
   return Array.isArray(value) ? value[0] : value;
-}
-
-function initials(fullName: string) {
-  const parts = fullName.trim().split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return '?';
-  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
-  return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
 }
 
 function claimKey(claim: BillItemClaim): string {
@@ -86,6 +71,7 @@ export default function SplitScreen() {
   const [claims, setClaims] = useState<BillItemClaim[]>([]);
   const [members, setMembers] = useState<GroupMemberProfile[]>([]);
   const [guests, setGuests] = useState<GuestDraft[]>([]);
+  const [sharePeople, setSharePeople] = useState<ShareSeat[]>([]);
   const [me, setMe] = useState<{ userId: string; displayName: string } | null>(null);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [paidById, setPaidById] = useState<string | null>(null);
@@ -117,14 +103,6 @@ export default function SplitScreen() {
     for (const claim of next) sums.set(claim.bill_item_id, (sums.get(claim.bill_item_id) ?? 0) + claim.claimed_ticks);
     setClaims(next);
     setItems(source.map((item) => ({ ...item, claimed_ticks: sums.get(item.id) ?? 0 })));
-    setGuests((current) => {
-      const merged = new Map(current.map((guest) => [guest.guestSessionId, guest]));
-      for (const claim of next) {
-        if (!claim.guest_session_id) continue;
-        merged.set(claim.guest_session_id, { guestSessionId: claim.guest_session_id, name: claim.claimant_display_name });
-      }
-      return [...merged.values()];
-    });
   }, []);
 
   const load = useCallback(async () => {
@@ -144,35 +122,21 @@ export default function SplitScreen() {
       if (!data) {
         setReceipt(null);
         setItems([]);
+        setSharePeople([]);
         return;
       }
       setReceipt(data.receipt);
-      const storedMode = resolveStoredServiceMode(data.receipt.service_assignment, data.receipt.service_party_size);
-      const servicePence = data.receipt.service_charge_pence ?? toMinorUnits(Number(data.receipt.service_charge || 0));
-      const guestCount = new Set(liveClaims.flatMap((claim) => claim.guest_session_id ? [claim.guest_session_id] : [])).size;
-      const partyDefault = defaultServicePartySize(data.receipt.table_headcount, Math.max(1, 1 + guestCount));
-      if (data.receipt.service_assignment == null && data.receipt.service_party_size == null && servicePence > 0) {
-        setServiceMode('table');
-        setServicePartySize(partyDefault);
-        void receiptService.updateSplitSettings(data.receipt.id, {
-          tableHeadcount: data.receipt.table_headcount ?? null,
-          serviceSplitMode: 'table',
-          servicePartySize: partyDefault,
-          serviceClaimKey: null,
-        }).then(() => {
-          setReceipt((current) => current ? {
-            ...current,
-            service_assignment: 'equal',
-            service_split_mode: 'equal',
-            service_party_size: partyDefault,
-            service_claim_key: null,
-          } : current);
-        }).catch(() => undefined);
-      } else {
-        setServiceMode(storedMode === 'equal' ? 'table' : storedMode);
-        setServicePartySize(data.receipt.service_party_size ?? (storedMode === 'equal' ? partyDefault : null));
-      }
+      const selection = initialServiceSelection({
+        serviceAssignment: data.receipt.service_assignment ?? null,
+        servicePartySize: data.receipt.service_party_size ?? null,
+        serviceSplitMode: data.receipt.service_split_mode ?? null,
+        tableHeadcount: data.receipt.table_headcount ?? null,
+      });
+      setServiceMode(selection.mode);
+      setServicePartySize(selection.partySize);
       setServiceClaimKey(data.receipt.service_claim_key ?? null);
+      const shareRows = await receiptService.listShareParticipants(receiptId).catch(() => [] as ShareSeat[]);
+      setSharePeople(shareRows);
       setMe(meResult);
       setPaidById(data.receipt.paid_by ?? data.receipt.host_id);
       applyClaims(liveClaims, data.items);
@@ -204,10 +168,24 @@ export default function SplitScreen() {
     void load();
   }, receiptId);
 
-  const people = useMemo(() => buildPeople(me, members, guests), [guests, me, members]);
+  const claimGuests = useMemo(() => claimGuestsFromClaims(claims), [claims]);
+  const people = useMemo(() => mergeSplitRoster({
+    me,
+    members,
+    claimGuests,
+    localGuests: guests,
+    shareParticipants: sharePeople,
+    colors: COLORS,
+  }), [claimGuests, guests, me, members, sharePeople]);
   const selected = people.find((person) => person.key === selectedKey) ?? people[0] ?? null;
-  const partySize = servicePartySize ?? defaultServicePartySize(receipt?.table_headcount, Math.max(1, people.length));
-  const tableActive = serviceMode === 'table' || serviceMode === 'equal';
+  const displayedParty = serviceMode === 'table'
+    ? (servicePartySize ?? tablePartySizeOnSelect(people.length))
+    : tablePartySizeOnSelect(people.length);
+  const tableActive = serviceMode === 'table';
+  const serviceSeats = useMemo(
+    () => people.map((person) => serviceSeatFor(person, receipt?.host_id ?? null)),
+    [people, receipt?.host_id],
+  );
   const ledger = useMemo(() => {
     const serviceMinor = receipt
       ? (receipt.service_charge_pence ?? toMinorUnits(Number(receipt.service_charge || 0)))
@@ -215,7 +193,6 @@ export default function SplitScreen() {
     const itemTotalMinor = items.reduce((sum, item) => (
       itemSplitMode(item) === 'complimentary' ? sum : sum + itemLinePence(item)
     ), 0);
-    const mode = serviceMode === 'equal' ? 'table' : serviceMode;
     return splitParticipantTotals({
       participantKeys: people.map((person) => person.key),
       claims: claims.map((claim) => ({
@@ -224,12 +201,13 @@ export default function SplitScreen() {
       })),
       itemTotalMinor,
       serviceMinor,
-      serviceMode: mode,
+      serviceMode,
       serviceClaimKey,
-      servicePartySize: partySize,
-      serviceSeats: people.map((person) => serviceSeat(person)),
+      servicePartySize: serviceMode === 'table' ? displayedParty : null,
+      serviceSeats,
+      equalIdentityKeys: people.map((person) => person.shareParticipantId ?? person.key),
     });
-  }, [claims, items, partySize, people, receipt, serviceClaimKey, serviceMode]);
+  }, [claims, displayedParty, items, people, receipt, serviceClaimKey, serviceMode, serviceSeats]);
   const settled = Boolean(receipt?.settled_at) || receipt?.status === 'settled';
   const cta = useMemo(() => splitFooterCta({
     unassignedMinor: ledger.unassignedMinor,
@@ -380,7 +358,10 @@ export default function SplitScreen() {
     setDraftName('');
     setAdding(false);
     tickHaptic();
-    void receiptService.ensureShareGuest(receipt.id, guest.guestSessionId, name).catch(() => {
+    void receiptService.ensureShareGuest(receipt.id, guest.guestSessionId, name).then(async () => {
+      const rows = await receiptService.listShareParticipants(receipt.id);
+      setSharePeople(rows);
+    }).catch(() => {
       setNotice(`${name} is on this phone. The shared link will update when you claim an item.`);
     });
   }
@@ -412,24 +393,32 @@ export default function SplitScreen() {
   const printedMinor = bill.grand_total_pence ?? toMinorUnits(Number(bill.total_amount || 0));
 
   function saveService(next: ServiceAssignment, party: number | null, claimKey: string | null) {
-    const resolved = next === 'equal' ? 'table' : next;
-    setServiceMode(resolved);
-    setServicePartySize(resolved === 'table' ? party : null);
-    setServiceClaimKey(resolved === 'claim' ? claimKey : null);
+    setServiceMode(next);
+    setServicePartySize(next === 'table' ? party : null);
+    setServiceClaimKey(next === 'claim' ? claimKey : null);
     void receiptService.updateSplitSettings(bill.id, {
       tableHeadcount: bill.table_headcount ?? null,
-      serviceSplitMode: resolved,
-      servicePartySize: resolved === 'table' ? party : null,
-      serviceClaimKey: resolved === 'claim' ? claimKey : null,
+      serviceSplitMode: next,
+      servicePartySize: next === 'table' ? party : null,
+      serviceClaimKey: next === 'claim' ? claimKey : null,
     }).then(() => {
       setReceipt((current) => current ? {
         ...current,
-        service_assignment: resolved === 'table' ? 'equal' : resolved,
-        service_split_mode: resolved === 'table' ? 'equal' : 'proportional',
-        service_party_size: resolved === 'table' ? party : null,
-        service_claim_key: resolved === 'claim' ? claimKey : null,
+        service_assignment: next === 'table' ? 'equal' : next,
+        service_split_mode: next === 'table' || next === 'equal' ? 'equal' : 'proportional',
+        service_party_size: next === 'table' ? party : null,
+        service_claim_key: next === 'claim' ? claimKey : null,
       } : current);
     }).catch(() => setNotice('Could not save the service split.'));
+  }
+
+  function stepTable(delta: number) {
+    if (serviceMode !== 'table') {
+      saveService('table', tablePartySizeOnSelect(people.length), null);
+      return;
+    }
+    const next = Math.min(50, Math.max(1, displayedParty + delta));
+    saveService('table', next, null);
   }
   const serviceMinor = receipt.service_charge_pence ?? toMinorUnits(Number(receipt.service_charge || 0));
   const selectedShare = selected ? ledger.totals[selected.key] : null;
@@ -615,31 +604,31 @@ export default function SplitScreen() {
               <Text style={styles.itemPrice}>{formatPence(serviceMinor)}</Text>
             </View>
             <View style={[styles.tableSplit, tableActive && styles.tableSplitOn]}>
-              <Text style={styles.tableSplitLabel}>Split between {partySize} people</Text>
+              <Text style={styles.tableSplitLabel}>Split between {displayedParty} people</Text>
               <View style={styles.tableStepper}>
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="Fewer people"
-                  accessibilityState={{ disabled: partySize <= 1 }}
-                  disabled={partySize <= 1}
-                  onPress={() => saveService('table', partySize - 1, null)}
-                  style={[styles.step, partySize <= 1 && styles.controlOff]}
+                  accessibilityState={{ disabled: displayedParty <= 1 }}
+                  disabled={displayedParty <= 1}
+                  onPress={() => stepTable(-1)}
+                  style={[styles.step, displayedParty <= 1 && styles.controlOff]}
                 >
                   <Text style={styles.stepText}>−</Text>
                 </Pressable>
-                <Text style={styles.tableCount}>{partySize}</Text>
+                <Text style={styles.tableCount}>{displayedParty}</Text>
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="More people"
-                  accessibilityState={{ disabled: partySize >= 50 }}
-                  disabled={partySize >= 50}
-                  onPress={() => saveService('table', partySize + 1, null)}
-                  style={[styles.step, partySize >= 50 && styles.controlOff]}
+                  accessibilityState={{ disabled: displayedParty >= 50 }}
+                  disabled={displayedParty >= 50}
+                  onPress={() => stepTable(1)}
+                  style={[styles.step, displayedParty >= 50 && styles.controlOff]}
                 >
                   <Text style={styles.stepText}>+</Text>
                 </Pressable>
               </View>
-              <Text style={styles.tableHint}>{tableHint(serviceMinor, partySize)}</Text>
+              <Text style={styles.tableHint}>{tableHint(serviceMinor, displayedParty)}</Text>
             </View>
             <View style={styles.modeRow}>
               {(['proportional', 'claim'] as const).map((mode) => {
@@ -718,7 +707,7 @@ export default function SplitScreen() {
       <Modal visible={adding} animationType="fade" transparent statusBarTranslucent onRequestClose={cancelAdd}>
         <KeyboardAvoidingView
           behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-          keyboardVerticalOffset={Platform.OS === 'ios' ? insets.top : 0}
+          keyboardVerticalOffset={0}
           style={styles.addModalFill}
         >
           <ScrollView
@@ -822,7 +811,7 @@ function ItemRow({
             <Pressable accessibilityRole="button" accessibilityLabel="Release one" accessibilityState={{ disabled: releaseDisabled }} disabled={releaseDisabled} onPress={onRelease} style={[styles.step, releaseDisabled && styles.controlOff]}>
               <Text style={styles.stepText}>−</Text>
             </Pressable>
-            <Text style={styles.stepCount}>{unitCountForTicks(mineTicks)}</Text>
+            <Text style={styles.stepCount}>{unitStepperLabel(mineTicks)}</Text>
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="Claim one"
@@ -893,73 +882,12 @@ function latestClaimant(claims: BillItemClaim[], itemId: string): string | null 
   return rows.length > 0 ? rows[rows.length - 1].claimant_display_name : null;
 }
 
-function hostPillName(fullName: string): string {
-  const first = fullName.trim().split(/\s+/).filter(Boolean)[0];
-  if (!first || first.toLowerCase() === 'you') return 'You';
-  return first;
-}
-
-function serviceSeat(person: Participant): TableSeat {
-  return {
-    id: person.key,
-    isHost: person.isYou,
-    name: person.fullName,
-    tieBreak: person.guestSessionId ?? person.userId ?? person.key,
-  };
-}
-
 function tableHint(serviceMinor: number, partySize: number): string {
   const shares = hamiltonSeatShares(serviceMinor, partySize);
   const low = Math.min(...shares);
   const high = Math.max(...shares);
   const each = low === high ? formatPence(low) : `${formatPence(low)}–${formatPence(high)}`;
   return `1 of ${partySize} · ${each} each`;
-}
-
-function buildPeople(
-  me: { userId: string; displayName: string } | null,
-  members: GroupMemberProfile[],
-  guests: GuestDraft[],
-): Participant[] {
-  const people: Participant[] = [];
-  if (me) {
-    people.push({
-      key: me.userId,
-      userId: me.userId,
-      guestSessionId: null,
-      name: hostPillName(me.displayName),
-      fullName: me.displayName,
-      initial: initials(me.displayName === 'You' ? 'You' : me.displayName),
-      color: COLORS[0],
-      isYou: true,
-    });
-  }
-  members.forEach((member, index) => {
-    if (me && member.userId === me.userId) return;
-    people.push({
-      key: member.userId,
-      userId: member.userId,
-      guestSessionId: null,
-      name: member.fullName,
-      fullName: member.fullName,
-      initial: initials(member.fullName),
-      color: COLORS[(index + 1) % COLORS.length],
-      isYou: false,
-    });
-  });
-  guests.forEach((guest, index) => {
-    people.push({
-      key: `guest:${guest.guestSessionId}`,
-      userId: null,
-      guestSessionId: guest.guestSessionId,
-      name: guest.name,
-      fullName: guest.name,
-      initial: initials(guest.name),
-      color: COLORS[(people.length + index) % COLORS.length],
-      isYou: false,
-    });
-  });
-  return people;
 }
 
 const styles = StyleSheet.create({
