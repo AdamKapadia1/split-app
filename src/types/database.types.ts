@@ -115,6 +115,22 @@ export interface Receipt {
   settled_by: string | null;
   /** Immutable timestamp recorded when the row was inserted. */
   readonly created_at: string;
+  /** Integer pence mirror of the claimable item subtotal. Null on a row the ledger has not filled yet. */
+  claimable_subtotal_pence?: number | null;
+  /** Integer pence mirror of the service charge. */
+  service_charge_pence?: number | null;
+  /** Integer pence discount. Zero when the bill has no discount. */
+  discount_pence?: number | null;
+  /** Integer pence mirror of the amount due. */
+  grand_total_pence?: number | null;
+  /** Printed total minus the reconciled total. Zero when the bill matches. */
+  variance_pence?: number | null;
+  /** Host-selected number of people at the table. Null until they set it. */
+  table_headcount?: number | null;
+  /** How a non-zero service charge is shared. */
+  service_split_mode?: 'proportional' | 'equal' | null;
+  /** Reconciliation state from the scan. Null until the ledger writes one. */
+  reconciliation_status?: string | null;
 }
 
 /**
@@ -142,6 +158,27 @@ export interface Item {
   quantity: number;
   /** When true, this line is excluded from tax allocation. */
   is_tax_exempt: boolean;
+  /** Integer pence for the whole line, including quantity. */
+  line_total_pence?: number | null;
+  /** How this line can be claimed. */
+  split_mode?: 'single' | 'units' | 'table_shared' | 'complimentary' | null;
+  /** Capacity of the line in ledger ticks. */
+  total_ticks?: number | null;
+  /** Ticks already taken by bill_item_claims. */
+  claimed_ticks?: number | null;
+}
+
+/** One atomic claim written by claim_bill_item. */
+export interface BillItemClaim {
+  readonly id: string;
+  bill_id: string;
+  bill_item_id: string;
+  claimant_user_id: string | null;
+  guest_session_id: string | null;
+  claimant_display_name: string;
+  claimed_ticks: number;
+  allocated_pence: number;
+  status: 'claimed' | 'paid';
 }
 
 /**

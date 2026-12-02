@@ -3,7 +3,16 @@ import type { PostgrestError } from '@supabase/supabase-js';
 import { supabase } from '@/lib/supabase';
 import { logger } from '@/utils/logger';
 import { mapErrorToUserMessage } from '@/utils/errorMapper';
-import type { Item, Receipt, ReceiptSplit, ReceiptStatus, SetReceiptSettledArgs, Split } from '@/types/database.types';
+import type { BillItemClaim, Item, Receipt, ReceiptSplit, ReceiptStatus, SetReceiptSettledArgs, Split } from '@/types/database.types';
+import {
+  claimOutcomeFromRpc,
+  claimOutcomeFromThrown,
+  createClaimIdempotencyKey,
+  guardClaimRequest,
+  reportClaimOutcome,
+  type ClaimOutcome,
+} from '@/utils/claimOutcome';
+import { reportClassifiedError } from '@/utils/sentry';
 import { isReceiptBalanceSettled } from '@/utils/homeBalances';
 import { toMinorUnits } from '@/utils/money';
 import { assertReceiptImagePath } from '@/utils/receiptImage';
@@ -24,7 +33,9 @@ const MONEY_LIMIT = 99_999_999.99;
 
 type ReceiptServiceCode = 'INSERT_FAILED' | 'UPDATE_FAILED' | 'FETCH_FAILED' | 'CLAIM_FAILED' | 'SAVE_FAILED' | 'SETTLE_FAILED' | 'VALIDATION_ERROR' | 'NOT_CONFIGURED';
 
-const RECEIPT_COLUMNS = 'id, host_id, paid_by, group_id, merchant_name, restaurant_name, website, currency_code, subtotal, tax_amount, service_charge, tip_amount, total_amount, image_url, image_path, status, settled_at, settled_by, created_at';
+const RECEIPT_COLUMNS = 'id, host_id, paid_by, group_id, merchant_name, restaurant_name, website, currency_code, subtotal, tax_amount, service_charge, tip_amount, total_amount, image_url, image_path, status, settled_at, settled_by, created_at, claimable_subtotal_pence, service_charge_pence, discount_pence, grand_total_pence, variance_pence, table_headcount, service_split_mode, reconciliation_status';
+
+const CLAIM_COLUMNS = 'id, bill_id, bill_item_id, claimant_user_id, guest_session_id, claimant_display_name, claimed_ticks, allocated_pence, status';
 
 type ReceiptTotalsUpdate = Partial<
   Pick<Receipt, 'subtotal' | 'tax_amount' | 'service_charge' | 'total_amount' | 'status' | 'merchant_name'> & {
@@ -168,27 +179,148 @@ export class ReceiptService {
     }
   }
 
-  async toggleItemClaim(itemId: string, userId: string, receiptId: string): Promise<void> {
+  /**
+   * Claims one whole unit for a real participant.
+   * Returns the typed outcome. Domain conflicts are not reported to Sentry.
+   */
+  async toggleItemClaim(itemId: string, userId: string, receiptId: string): Promise<ClaimOutcome> {
+    requireId(receiptId, 'receiptId');
+    return this.claimBillItem({
+      billItemId: itemId,
+      requestedTicks: 720720,
+      claimantDisplayName: 'You',
+      idempotencyKey: createClaimIdempotencyKey(),
+      onBehalfOfUserId: userId,
+    });
+  }
+
+  async claimBillItem(input: {
+    billItemId: string;
+    requestedTicks: number;
+    claimantDisplayName: string;
+    idempotencyKey: string;
+    guestSessionId?: string | null;
+    onBehalfOfUserId?: string | null;
+  }): Promise<ClaimOutcome> {
+    const guarded = guardClaimRequest({
+      requestedTicks: input.requestedTicks,
+      onBehalfOfUserId: input.onBehalfOfUserId,
+    });
+    if (guarded) return guarded;
+
+    const displayName = input.claimantDisplayName.trim();
+    if (!displayName) {
+      return claimOutcomeFromRpc({ ok: false, code: 'INVALID_TICKS' });
+    }
+    const meta = {
+      billItemId: input.billItemId,
+      requestedTicks: input.requestedTicks,
+    };
     try {
-      const item = requireId(itemId, 'itemId');
-      const user = requireId(userId, 'userId');
-      requireId(receiptId, 'receiptId');
       const client = requireClient();
-
-      const existing = await client.from('splits').select('*').eq('item_id', item).eq('user_id', user).maybeSingle();
-      if (existing.error) throw new ReceiptServiceError('CLAIM_FAILED', existing.error.message, existing.error);
-
-      if (existing.data && !existing.error) {
-        const split = parseSplit(existing.data, 'CLAIM_FAILED');
-        const removed = await client.from('splits').delete().eq('id', split.id);
-        if (removed.error) throw new ReceiptServiceError('CLAIM_FAILED', removed.error.message, removed.error);
-        return;
+      const { data, error } = await client.rpc('claim_bill_item', {
+        p_bill_item_id: requireId(input.billItemId, 'billItemId'),
+        p_requested_ticks: input.requestedTicks,
+        p_claimant_display_name: displayName,
+        p_idempotency_key: requireId(input.idempotencyKey, 'idempotencyKey'),
+        p_guest_session_id: input.guestSessionId ?? null,
+        p_on_behalf_of: input.onBehalfOfUserId ?? null,
+      });
+      if (error) {
+        const outcome = claimOutcomeFromThrown(error);
+        reportClaimOutcome(outcome, reportClassifiedError, meta);
+        return outcome;
       }
-
-      const inserted = await client.from('splits').insert({ item_id: itemId, user_id: userId, receipt_id: receiptId, amount_owed: 0 });
-      if (inserted.error) throw new ReceiptServiceError('CLAIM_FAILED', inserted.error.message, inserted.error);
+      const outcome = claimOutcomeFromRpc(data);
+      reportClaimOutcome(outcome, reportClassifiedError, {
+        ...meta,
+        remainingTicks: outcome.remainingTicks,
+        sqlstate: outcome.ok ? undefined : outcome.sqlstate,
+      });
+      return outcome;
     } catch (caught) {
-      throw logged('toggleItemClaim', 'CLAIM_FAILED', 'Could not update the claim.', caught);
+      const outcome = claimOutcomeFromThrown(caught);
+      reportClaimOutcome(outcome, reportClassifiedError, meta);
+      return outcome;
+    }
+  }
+
+  async releaseBillItemClaim(claimId: string): Promise<ClaimOutcome> {
+    const meta = { billItemId: claimId };
+    try {
+      const client = requireClient();
+      const { data, error } = await client.rpc('release_bill_item_claim', {
+        p_claim_id: requireId(claimId, 'claimId'),
+      });
+      if (error) {
+        const outcome = claimOutcomeFromThrown(error);
+        reportClaimOutcome(outcome, reportClassifiedError, meta);
+        return outcome;
+      }
+      const outcome = claimOutcomeFromRpc(data);
+      reportClaimOutcome(outcome, reportClassifiedError, {
+        ...meta,
+        remainingTicks: outcome.remainingTicks,
+        sqlstate: outcome.ok ? undefined : outcome.sqlstate,
+      });
+      return outcome;
+    } catch (caught) {
+      const outcome = claimOutcomeFromThrown(caught);
+      reportClaimOutcome(outcome, reportClassifiedError, meta);
+      return outcome;
+    }
+  }
+
+  async listBillItemClaims(receiptId: string): Promise<BillItemClaim[]> {
+    try {
+      const id = requireId(receiptId, 'receiptId');
+      const client = requireClient();
+      const { data, error } = await client.from('bill_item_claims').select(CLAIM_COLUMNS).eq('bill_id', id);
+      if (error) throw new ReceiptServiceError('FETCH_FAILED', error.message, error);
+      return parseBillItemClaims(data);
+    } catch (caught) {
+      throw logged('listBillItemClaims', 'FETCH_FAILED', 'Could not load claims.', caught);
+    }
+  }
+
+  async getSignedInClaimant(): Promise<{ userId: string; displayName: string } | null> {
+    try {
+      const client = requireClient();
+      const { data, error } = await client.auth.getUser();
+      if (error || !data.user?.id) return null;
+      const userId = data.user.id;
+      const profile = await client.from('profiles').select('full_name').eq('id', userId).maybeSingle();
+      const stored = profile.data && typeof profile.data === 'object' && 'full_name' in profile.data
+        ? profile.data.full_name
+        : null;
+      const metadata = data.user.user_metadata as { full_name?: unknown; name?: unknown } | undefined;
+      const displayName = firstText(stored, metadata?.full_name, metadata?.name) ?? 'You';
+      return { userId, displayName };
+    } catch {
+      return null;
+    }
+  }
+
+  async updateSplitSettings(
+    receiptId: string,
+    settings: { tableHeadcount: number | null; serviceSplitMode: 'proportional' | 'equal' },
+  ): Promise<void> {
+    try {
+      const id = requireId(receiptId, 'receiptId');
+      if (settings.tableHeadcount != null && (!Number.isInteger(settings.tableHeadcount) || settings.tableHeadcount < 1 || settings.tableHeadcount > 50)) {
+        throw new ReceiptServiceError('VALIDATION_ERROR', 'tableHeadcount must be from 1 to 50.');
+      }
+      if (settings.serviceSplitMode !== 'proportional' && settings.serviceSplitMode !== 'equal') {
+        throw new ReceiptServiceError('VALIDATION_ERROR', 'serviceSplitMode is invalid.');
+      }
+      const client = requireClient();
+      const { error } = await client.from('receipts').update({
+        table_headcount: settings.tableHeadcount,
+        service_split_mode: settings.serviceSplitMode,
+      }).eq('id', id);
+      if (error) throw new ReceiptServiceError('UPDATE_FAILED', error.message, error);
+    } catch (caught) {
+      throw logged('updateSplitSettings', 'UPDATE_FAILED', 'Could not save split settings.', caught);
     }
   }
 
@@ -592,6 +724,14 @@ function parseReceipt(value: unknown, code: ReceiptServiceCode): StoredReceipt {
     settled_at: readNullableString(row, 'settled_at', code),
     settled_by: readNullableString(row, 'settled_by', code),
     created_at: readString(row, 'created_at', code),
+    claimable_subtotal_pence: readOptionalInt(row, 'claimable_subtotal_pence'),
+    service_charge_pence: readOptionalInt(row, 'service_charge_pence'),
+    discount_pence: readOptionalInt(row, 'discount_pence'),
+    grand_total_pence: readOptionalInt(row, 'grand_total_pence'),
+    variance_pence: readOptionalInt(row, 'variance_pence'),
+    table_headcount: readOptionalInt(row, 'table_headcount'),
+    service_split_mode: readSplitMode(row.service_split_mode),
+    reconciliation_status: readLooseString(row.reconciliation_status),
   };
 }
 
@@ -607,6 +747,10 @@ function parseItems(value: unknown, code: ReceiptServiceCode): Item[] {
       price: readStoredMoney(row, 'price', code),
       quantity: readStoredQuantity(row, code),
       is_tax_exempt: readStoredBoolean(row, 'is_tax_exempt', code),
+      line_total_pence: readOptionalInt(row, 'line_total_pence'),
+      split_mode: readItemSplitMode(row.split_mode),
+      total_ticks: readOptionalInt(row, 'total_ticks'),
+      claimed_ticks: readOptionalInt(row, 'claimed_ticks'),
     };
   });
 }
@@ -698,6 +842,70 @@ function readMinor(row: Record<string, unknown>, field: string, code: ReceiptSer
   const numeric = typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : Number.NaN;
   if (!Number.isInteger(numeric)) throw new ReceiptServiceError(code, `Response field ${field} was not an integer.`);
   return numeric;
+}
+
+function parseBillItemClaims(value: unknown): BillItemClaim[] {
+  if (!Array.isArray(value)) return [];
+  const claims: BillItemClaim[] = [];
+  for (const entry of value) {
+    if (!entry || typeof entry !== 'object') continue;
+    const row = entry as Record<string, unknown>;
+    const id = typeof row.id === 'string' ? row.id : null;
+    const billId = typeof row.bill_id === 'string' ? row.bill_id : null;
+    const itemId = typeof row.bill_item_id === 'string' ? row.bill_item_id : null;
+    const name = typeof row.claimant_display_name === 'string' ? row.claimant_display_name.trim() : '';
+    const ticks = readOptionalInt(row, 'claimed_ticks');
+    const pence = readOptionalInt(row, 'allocated_pence');
+    if (!id || !billId || !itemId || !name || ticks == null || ticks <= 0 || pence == null || pence < 0) continue;
+    claims.push({
+      id,
+      bill_id: billId,
+      bill_item_id: itemId,
+      claimant_user_id: typeof row.claimant_user_id === 'string' ? row.claimant_user_id : null,
+      guest_session_id: typeof row.guest_session_id === 'string' && row.guest_session_id.trim() ? row.guest_session_id.trim() : null,
+      claimant_display_name: name,
+      claimed_ticks: ticks,
+      allocated_pence: pence,
+      status: row.status === 'paid' ? 'paid' : 'claimed',
+    });
+  }
+  return claims;
+}
+
+function readOptionalInt(row: Record<string, unknown>, field: string): number | null {
+  const value = row[field];
+  if (value == null) return null;
+  if (typeof value === 'number' && Number.isSafeInteger(value)) return value;
+  if (typeof value === 'string' && /^-?\d+$/.test(value.trim())) {
+    const parsed = Number(value);
+    return Number.isSafeInteger(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+function readLooseString(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function readSplitMode(value: unknown): 'proportional' | 'equal' | null {
+  if (value === 'proportional' || value === 'equal') return value;
+  return null;
+}
+
+function readItemSplitMode(value: unknown): Item['split_mode'] {
+  if (value === 'single' || value === 'units' || value === 'table_shared' || value === 'complimentary') return value;
+  return null;
+}
+
+function firstText(...values: unknown[]): string | null {
+  for (const value of values) {
+    if (typeof value !== 'string') continue;
+    const trimmed = value.trim();
+    if (trimmed) return trimmed;
+  }
+  return null;
 }
 
 function readStringList(row: Record<string, unknown>, field: string, code: ReceiptServiceCode): string[] {

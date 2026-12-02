@@ -4,6 +4,8 @@ export type TelemetryHints = {
   scope?: unknown;
   operation?: unknown;
   unauthenticated?: boolean;
+  /** Allowlisted Sentry tags. Unknown keys are dropped before they leave the device. */
+  tags?: Record<string, string | number | null | undefined>;
 };
 
 export type ClassifiedTelemetry = {

@@ -1,73 +1,41 @@
-import { BlurTargetView } from 'expo-blur';
-import { Image } from 'expo-image';
-import { useLocalSearchParams } from 'expo-router';
-import { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Platform, ScrollView, Share, StyleSheet, Text, TouchableOpacity, View, type NativeScrollEvent, type NativeSyntheticEvent } from 'react-native';
-import Animated, { FadeIn, FadeInRight } from 'react-native-reanimated';
+import { Ionicons } from '@expo/vector-icons';
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
+import { useCallback, useMemo, useRef, useState } from 'react';
+import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { Frost } from '@/components/frost';
-import { sharedViaBrand } from '@/constants/brand';
 import { NightScreen } from '@/components/night-screen';
-import { Colors, Spacing } from '@/constants/theme';
 import { theme } from '@/theme/theme';
-import { mediumHaptic, successHaptic, tickHaptic } from '@/lib/haptics';
-import { SnapPressable, useSnapScale } from '@/lib/use-snap-scale';
+import { mediumHaptic, tickHaptic } from '@/lib/haptics';
 import { groupService, type GroupMemberProfile } from '@/services/GroupService';
 import { receiptService } from '@/services/ReceiptService';
-import type { Item, Receipt, Split } from '@/types/database.types';
-import { allocateBillAdjustmentPence } from '@/utils/ledgerMath';
+import type { BillItemClaim, Item, Receipt } from '@/types/database.types';
+import { claimScreenMessage, createClaimIdempotencyKey } from '@/utils/claimOutcome';
+import { allocateBillAdjustmentPence, TICKS_PER_UNIT, ticksForFraction } from '@/utils/ledgerMath';
 import { allocateByItems, extrasMinor, formatPence, toMinorUnits } from '@/utils/money';
-import { mapErrorToUserMessage } from '@/utils/errorMapper';
-import { logger } from '@/utils/logger';
+import { participantShareLabel, selectionAdjustmentPreview } from '@/utils/receiptViewModel';
+import { itemLinePence, itemSplitMode, itemTotalTicks, remainingCapacityLabel, unitCountForTicks } from '@/utils/splitAssignment';
 
-const PEOPLE = [
-  { id: '11111111-1111-4111-a111-111111111111', name: 'Me', initial: 'M', color: theme.colors.accent },
-  { id: '22222222-2222-4222-a222-222222222222', name: 'Sarah', initial: 'S', color: '#C084FC' },
-  { id: '33333333-3333-4333-a333-333333333333', name: 'Mike', initial: 'Mi', color: '#22D3EE' },
-] as const;
+const COLORS = [theme.colors.accent, '#C084FC', '#22D3EE', theme.colors.positive, '#F472B6', theme.colors.warning];
 
-const MEMBER_COLORS = [theme.colors.accent, '#C084FC', '#22D3EE', theme.colors.positive, '#F472B6', theme.colors.warning, '#FB7185', '#A78BFA'];
-
-type SplitPerson = {
-  id: string;
+type Participant = {
+  key: string;
+  userId: string | null;
+  guestSessionId: string | null;
   name: string;
+  fullName: string;
   initial: string;
   color: string;
+  isYou: boolean;
 };
 
-type LedgerData = {
-  receipt: Receipt;
-  items: Item[];
-  splits: Split[];
+type GuestDraft = {
+  guestSessionId: string;
+  name: string;
 };
-
-function formatMoney(amount: number, currency: string) {
-  try {
-    return new Intl.NumberFormat('en-GB', { style: 'currency', currency }).format(amount);
-  } catch {
-    return new Intl.NumberFormat('en-GB', { style: 'currency', currency: 'GBP' }).format(amount);
-  }
-}
-
-function roundMoney(amount: number) {
-  return Math.round(amount * 100) / 100;
-}
 
 function firstParam(value: string | string[] | undefined) {
   return Array.isArray(value) ? value[0] : value;
-}
-
-function toImageUri(uri: string | null) {
-  if (!uri) return '';
-  if (/^(file|content|ph|assets-library|http|data):/i.test(uri)) {
-    return uri;
-  }
-  return `data:image/jpeg;base64,${uri}`;
-}
-
-function personById(people: readonly SplitPerson[], id: string) {
-  return people.find((person) => person.id === id);
 }
 
 function initials(fullName: string) {
@@ -77,570 +45,663 @@ function initials(fullName: string) {
   return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
 }
 
-function toSplitPerson(member: GroupMemberProfile, index: number): SplitPerson {
-  return {
-    id: member.userId,
-    name: member.fullName,
-    initial: initials(member.fullName),
-    color: MEMBER_COLORS[index % MEMBER_COLORS.length],
-  };
+function claimKey(claim: BillItemClaim): string {
+  if (claim.guest_session_id) return `guest:${claim.guest_session_id}`;
+  return claim.claimant_user_id ?? claim.id;
 }
 
-function preferredMemberId(receipt: Receipt, roster: GroupMemberProfile[]) {
-  const preferred = receipt.paid_by ?? receipt.host_id;
-  if (roster.some((member) => member.userId === preferred)) return preferred;
-  if (roster.some((member) => member.userId === receipt.host_id)) return receipt.host_id;
-  return roster[0]?.userId ?? null;
-}
-
-function lineMinor(item: Item) {
-  return toMinorUnits(item.price) * item.quantity;
-}
-
-function receiptExtrasMinor(items: Item[], receipt: Receipt) {
-  return extrasMinor(items.reduce((sum, item) => sum + lineMinor(item), 0), toMinorUnits(receipt.total_amount));
-}
-
-function memberShares(items: Item[], claims: Record<string, string[]>, memberIds: string[], receipt: Receipt) {
-  return allocateByItems(
-    items.map((item) => ({
-      id: item.id,
-      priceMinor: lineMinor(item),
-      assignedUserIds: claims[item.id] ?? [],
-    })),
-    receiptExtrasMinor(items, receipt),
-    memberIds,
-  );
-}
-
-// Fixed share calculation to use the live Supabase Item array
-function shareFor(items: Item[], claims: Record<string, string[]>, personId: string, subtotal: number, serviceCharge: number) {
-  const subtotalShare = roundMoney(
-    items.reduce((sum, item) => {
-      const claimants = claims[item.id] ?? [];
-      if (!claimants.includes(personId) || claimants.length === 0) {
-        return sum;
-      }
-      return sum + Number(item.price) / claimants.length;
-    }, 0)
-  );
-  
-  const serviceShare = roundMoney(
-    subtotal > 0 ? (subtotalShare / subtotal) * serviceCharge : 0
-  );
-
-  return {
-    subtotalShare,
-    serviceShare,
-    owed: roundMoney(subtotalShare + serviceShare),
-  };
+function moneyLabel(amount: number, currency: string) {
+  try {
+    return new Intl.NumberFormat('en-GB', { style: 'currency', currency }).format(amount);
+  } catch {
+    return formatPence(toMinorUnits(amount));
+  }
 }
 
 export default function SplitScreen() {
   const insets = useSafeAreaInsets();
+  const router = useRouter();
   const { id: idParam } = useLocalSearchParams<{ id?: string | string[] }>();
   const receiptId = firstParam(idParam);
-  
-  const [ledgerData, setLedgerData] = useState<LedgerData | null>(null);
-  const [isLoading, setIsLoading] = useState(true);
+  const [receipt, setReceipt] = useState<Receipt | null>(null);
+  const [items, setItems] = useState<Item[]>([]);
+  const [claims, setClaims] = useState<BillItemClaim[]>([]);
   const [members, setMembers] = useState<GroupMemberProfile[]>([]);
+  const [guests, setGuests] = useState<GuestDraft[]>([]);
+  const [me, setMe] = useState<{ userId: string; displayName: string } | null>(null);
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [paidById, setPaidById] = useState<string | null>(null);
-  const [groupError, setGroupError] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false);
-  const [saveError, setSaveError] = useState<string | null>(null);
-  const [saved, setSaved] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [pendingItemId, setPendingItemId] = useState<string | null>(null);
+  const [adding, setAdding] = useState(false);
+  const [draftName, setDraftName] = useState('');
+  const [footerHeight, setFooterHeight] = useState(128);
+  const lock = useRef<string | null>(null);
 
-  const [selectedId, setSelectedId] = useState<string>(PEOPLE[0].id);
-  // Local state for instant visual feedback before persisting
-  const [claims, setClaims] = useState<Record<string, string[]>>({});
+  const goBack = useCallback(() => {
+    if (router.canGoBack()) router.back();
+    else router.replace('/');
+  }, [router]);
 
-  const isGroup = Boolean(ledgerData?.receipt.group_id);
-  const people: SplitPerson[] = isGroup
-    ? members.map((member, index) => toSplitPerson(member, index))
-    : PEOPLE.map((person) => ({ id: person.id, name: person.name, initial: person.initial, color: person.color }));
-  const selected = personById(people, selectedId) ?? people[0];
-  const memberIds = members.map((member) => member.userId);
-  const groupShares = isGroup && ledgerData
-    ? memberShares(ledgerData.items, claims, memberIds, ledgerData.receipt)
-    : {};
-  
-  const scrollAnchor = useRef(0);
-
-  // Load the live data from Supabase
-  useEffect(() => {
-    async function loadLedger() {
-      if (!receiptId) {
-        setIsLoading(false);
-        return;
-      }
-      try {
-        setIsLoading(true);
-        const data = await receiptService.getReceiptWithItems(receiptId);
-        if (!data) {
-          setLedgerData(null);
-          return;
-        }
-        setLedgerData(data as LedgerData);
-
-        if (data.receipt.group_id) {
-          try {
-            const [roster, savedSplits] = await Promise.all([
-              groupService.getGroupMembers(data.receipt.group_id),
-              receiptService.getReceiptSplits(data.receipt.id),
-            ]);
-            const rosterIds = new Set(roster.map((member) => member.userId));
-            const initialClaims: Record<string, string[]> = {};
-            for (const split of savedSplits) {
-              if (!rosterIds.has(split.user_id)) continue;
-              for (const itemId of split.item_ids) {
-                const existing = initialClaims[itemId] ?? [];
-                if (!existing.includes(split.user_id)) existing.push(split.user_id);
-                initialClaims[itemId] = existing;
-              }
-            }
-            const preferred = preferredMemberId(data.receipt, roster);
-            setMembers(roster);
-            setClaims(initialClaims);
-            setPaidById(preferred);
-            setGroupError(null);
-            if (preferred) setSelectedId(preferred);
-          } catch {
-            logger.error('split', { code: 'GROUP_FAILED' });
-            setMembers([]);
-            setClaims({});
-            setPaidById(null);
-            setGroupError('Could not load this group.');
-          }
-        } else {
-          setMembers([]);
-          setPaidById(null);
-          setGroupError(null);
-          // Populate local claims state from database splits
-          const initialClaims: Record<string, string[]> = {};
-          data.splits.forEach(split => {
-            if (!initialClaims[split.item_id]) initialClaims[split.item_id] = [];
-            // Claims from a personal receipt stay on the matching mock person, otherwise Me.
-            const pid = PEOPLE.some(p => p.id === split.user_id) ? split.user_id : PEOPLE[0].id;
-            if (!initialClaims[split.item_id].includes(pid)) {
-               initialClaims[split.item_id].push(pid);
-            }
-          });
-          setClaims(initialClaims);
-        }
-      } catch {
-        logger.error('split', { code: 'LEDGER_FAILED' });
-      } finally {
-        setIsLoading(false);
-      }
-    }
-    loadLedger();
-  }, [receiptId]);
-
-  function onPeopleScroll(event: NativeSyntheticEvent<NativeScrollEvent>) {
-    const x = event.nativeEvent.contentOffset.x;
-    if (Math.abs(x - scrollAnchor.current) < 64) return;
-    scrollAnchor.current = x;
-    tickHaptic();
-  }
-
-  async function shareBreakdown() {
-    if (!ledgerData) return;
-    try {
-      const assigned = people.filter((person) => Object.values(claims).some((c) => c.includes(person.id)));
-      if (assigned.length === 0) {
-        await Share.share({ message: `Receipt breakdown: no items assigned yet. ${sharedViaBrand()}` });
-        return;
-      }
-      const parts = assigned.map((person) => {
-        if (isGroup) {
-          return `${person.name} owes ${formatPence(groupShares[person.id] ?? 0)}`;
-        }
-        const { owed } = shareFor(ledgerData.items, claims, person.id, Number(ledgerData.receipt.subtotal), Number(ledgerData.receipt.service_charge));
-        return `${person.name} owes ${formatMoney(owed, ledgerData.receipt.currency_code)}`;
-      });
-      await Share.share({ message: `Receipt breakdown: ${parts.join(' | ')}. Includes tax and tip. ${sharedViaBrand()}` });
-    } catch {
-      // Dismissed
-    }
-  }
-
-  function splitEqually() {
-    if (!ledgerData || members.length === 0) return;
-    const ids = members.map((member) => member.userId);
-    const next: Record<string, string[]> = {};
-    for (const item of ledgerData.items) next[item.id] = [...ids];
+  const applyClaims = useCallback((next: BillItemClaim[], source: Item[]) => {
+    const sums = new Map<string, number>();
+    for (const claim of next) sums.set(claim.bill_item_id, (sums.get(claim.bill_item_id) ?? 0) + claim.claimed_ticks);
     setClaims(next);
-    setSaved(false);
-    setSaveError(null);
-    tickHaptic();
-  }
+    setItems(source.map((item) => ({ ...item, claimed_ticks: sums.get(item.id) ?? 0 })));
+    setGuests((current) => {
+      const merged = new Map(current.map((guest) => [guest.guestSessionId, guest]));
+      for (const claim of next) {
+        if (!claim.guest_session_id) continue;
+        merged.set(claim.guest_session_id, { guestSessionId: claim.guest_session_id, name: claim.claimant_display_name });
+      }
+      return [...merged.values()];
+    });
+  }, []);
 
-  async function saveSplit() {
-    if (!ledgerData || !paidById || members.length === 0 || saving) return;
-    const ids = members.map((member) => member.userId);
-    const shares = memberShares(ledgerData.items, claims, ids, ledgerData.receipt);
-    setSaving(true);
-    setSaveError(null);
-    setSaved(false);
+  const load = useCallback(async () => {
+    if (!receiptId) {
+      setLoading(false);
+      return;
+    }
+    try {
+      const [data, meResult] = await Promise.all([
+        receiptService.getReceiptWithItems(receiptId),
+        receiptService.getSignedInClaimant(),
+      ]);
+      const liveClaims = await receiptService.listBillItemClaims(receiptId).catch(() => {
+        setNotice('Could not load existing claims.');
+        return [] as BillItemClaim[];
+      });
+      if (!data) {
+        setReceipt(null);
+        setItems([]);
+        return;
+      }
+      setReceipt(data.receipt);
+      setMe(meResult);
+      setPaidById(data.receipt.paid_by ?? data.receipt.host_id);
+      applyClaims(liveClaims, data.items);
+      if (data.receipt.group_id) {
+        try {
+          setMembers(await groupService.getGroupMembers(data.receipt.group_id));
+        } catch {
+          setMembers([]);
+          setNotice('Could not load this group.');
+        }
+      } else {
+        setMembers([]);
+      }
+      setSelectedKey((current) => current ?? meResult?.userId ?? null);
+    } catch {
+      setNotice('Could not load this bill.');
+    } finally {
+      setLoading(false);
+    }
+  }, [applyClaims, receiptId]);
+
+  useFocusEffect(useCallback(() => {
+    void load();
+  }, [load]));
+
+  const people = useMemo(() => buildPeople(me, members, guests), [guests, me, members]);
+  const selected = people.find((person) => person.key === selectedKey) ?? people[0] ?? null;
+
+  const servicePence = receipt ? (receipt.service_charge_pence ?? toMinorUnits(Number(receipt.service_charge || 0))) : 0;
+  const discountPence = receipt?.discount_pence ?? 0;
+  const claimablePence = items.reduce((sum, item) => (itemSplitMode(item) === 'complimentary' ? sum : sum + itemLinePence(item)), 0);
+  const selectedPence = selected
+    ? claims.filter((claim) => claimKey(claim) === selected.key).reduce((sum, claim) => sum + claim.allocated_pence, 0)
+    : 0;
+  const adjustment = selected && selectedPence > 0 && claimablePence > 0 && (servicePence !== 0 || discountPence !== 0)
+    ? allocateBillAdjustmentPence({
+      serviceChargePence: servicePence,
+      discountPence,
+      claimableSubtotalPence: claimablePence,
+      previouslyClaimedSubtotalPence: 0,
+      previouslyAllocatedAdjustmentPence: 0,
+      newClaimSubtotalPence: selectedPence,
+    })
+    : 0;
+  const adjustmentLabel = selectionAdjustmentPreview({
+    servicePence,
+    discountPence,
+    claimablePence,
+    selectedPence,
+  });
+
+  async function refreshClaims(source = items) {
+    if (!receiptId || !receipt) return;
+    const liveClaims = await receiptService.listBillItemClaims(receiptId);
+    applyClaims(liveClaims, source);
+    if (!receipt.group_id || !paidById) return;
+    const memberIds = people.flatMap((person) => (person.userId ? [person.userId] : []));
+    if (memberIds.length === 0) return;
+    const shares = allocateByItems(
+      source.map((item) => ({
+        id: item.id,
+        priceMinor: itemLinePence(item),
+        assignedUserIds: [...new Set(liveClaims.flatMap((claim) => (
+          claim.bill_item_id === item.id && claim.claimant_user_id && !claim.guest_session_id
+            ? [claim.claimant_user_id]
+            : []
+        )))],
+      })),
+      extrasMinor(source.reduce((sum, item) => sum + itemLinePence(item), 0), toMinorUnits(Number(receipt.total_amount || 0))),
+      memberIds,
+    );
     try {
       await receiptService.saveReceiptSplits(
-        ledgerData.receipt.id,
+        receipt.id,
         paidById,
-        ids.map((userId) => ({
+        memberIds.map((userId) => ({
           user_id: userId,
           amount_minor: shares[userId] ?? 0,
-          item_ids: ledgerData.items.filter((item) => (claims[item.id] ?? []).includes(userId)).map((item) => item.id),
+          item_ids: [...new Set(liveClaims.flatMap((claim) => (
+            claim.claimant_user_id === userId && !claim.guest_session_id ? [claim.bill_item_id] : []
+          )))],
         })),
       );
-      setLedgerData((current) => (
-        current ? { ...current, receipt: { ...current.receipt, paid_by: paidById } } : current
-      ));
-      setSaved(true);
-      successHaptic();
-    } catch (error) {
-      logger.error('split', { code: 'SAVE_FAILED' });
-      setSaveError(mapErrorToUserMessage(error, 'Could not save this split.'));
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function toggleClaim(itemId: string) {
-    if (!receiptId || !selected) return;
-
-    setSaved(false);
-    setSaveError(null);
-    // Optimistic UI update for zero lag
-    setClaims(current => {
-      const existing = current[itemId] ?? [];
-      const next = existing.includes(selected.id)
-        ? existing.filter((id) => id !== selected.id)
-        : [...existing, selected.id];
-      return { ...current, [itemId]: next };
-    });
-
-    if (isGroup) return;
-
-    // Persist to database in background
-    try {
-      // Assuming selected.id is the user's UUID in a real auth setup.
-      await receiptService.toggleItemClaim(itemId, selected.id, receiptId);
     } catch {
-      logger.error('split', { code: 'CLAIM_FAILED' });
-      // If persistence fails, you could revert the optimistic state here
+      setNotice('The claim was saved, but the group split could not be updated.');
     }
   }
 
-  if (isLoading) {
+  async function claimTicks(item: Item, ticks: number) {
+    if (!receipt || !selected || !me || lock.current) return;
+    if (receipt.settled_at || receipt.status === 'settled') {
+      setNotice('This bill is already settled.');
+      return;
+    }
+    if (itemSplitMode(item) === 'complimentary') {
+      setNotice('This item is complimentary, so there is nothing to claim.');
+      return;
+    }
+    const remaining = itemTotalTicks(item) - Math.max(0, item.claimed_ticks ?? 0);
+    if (remaining <= 0 || ticks > remaining) {
+      const name = latestClaimant(claims, item.id);
+      setNotice(name ? `Claimed by ${name}.` : 'Nothing left on this item.');
+      return;
+    }
+    if (selected.userId && selected.userId !== me.userId && receipt.host_id !== me.userId) {
+      setNotice('Only the host can assign an item to someone else.');
+      return;
+    }
+    lock.current = item.id;
+    setPendingItemId(item.id);
+    setNotice(null);
+    const outcome = await receiptService.claimBillItem({
+      billItemId: item.id,
+      requestedTicks: ticks,
+      claimantDisplayName: selected.isYou ? me.displayName : selected.fullName,
+      idempotencyKey: createClaimIdempotencyKey(),
+      guestSessionId: selected.guestSessionId,
+      onBehalfOfUserId: selected.userId,
+    });
+    const message = claimScreenMessage(outcome);
+    if (message) setNotice(message);
+    try {
+      await refreshClaims();
+    } catch {
+      setNotice((current) => current ?? 'Could not refresh this bill.');
+    } finally {
+      lock.current = null;
+      setPendingItemId(null);
+    }
+  }
+
+  async function releaseLatest(item: Item) {
+    if (!selected || lock.current) return;
+    const mine = claims.filter((claim) => claim.bill_item_id === item.id && claimKey(claim) === selected.key);
+    const open = mine.filter((claim) => claim.status !== 'paid');
+    if (open.length === 0) {
+      setNotice(mine.length > 0 ? 'This item is already settled.' : 'Nothing to release.');
+      return;
+    }
+    lock.current = item.id;
+    setPendingItemId(item.id);
+    setNotice(null);
+    const outcome = await receiptService.releaseBillItemClaim(open[open.length - 1].id);
+    const message = claimScreenMessage(outcome);
+    if (message) setNotice(message);
+    try {
+      await refreshClaims();
+    } catch {
+      setNotice((current) => current ?? 'Could not refresh this bill.');
+    } finally {
+      lock.current = null;
+      setPendingItemId(null);
+    }
+  }
+
+  function addGuest() {
+    const name = draftName.trim();
+    if (!name) return;
+    const guest = { guestSessionId: createClaimIdempotencyKey(), name };
+    setGuests((current) => [...current, guest]);
+    setSelectedKey(`guest:${guest.guestSessionId}`);
+    setDraftName('');
+    setAdding(false);
+    tickHaptic();
+  }
+
+  if (loading) {
     return (
       <NightScreen>
-        <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center' }}>
+        <ScreenHeader insetsTop={insets.top} title="Assign Items" total="" onBack={goBack} />
+        <View style={styles.center}>
           <ActivityIndicator size="large" color={theme.colors.accent} />
         </View>
       </NightScreen>
     );
   }
 
-  if (!ledgerData) {
+  if (!receipt) {
     return (
       <NightScreen>
-        <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', padding: 20 }}>
-          <Text style={{ color: theme.colors.textPrimary, textAlign: 'center', fontSize: 18 }}>
-            No receipt selected. Please start a scan or select a receipt from the home screen.
-          </Text>
+        <ScreenHeader insetsTop={insets.top} title="Assign Items" total="" onBack={goBack} />
+        <View style={styles.center}>
+          <Text style={styles.emptyTitle}>No receipt selected</Text>
+          <Text style={styles.emptyBody}>Go back and open a bill to assign items.</Text>
         </View>
       </NightScreen>
     );
   }
 
-  const { receipt, items } = ledgerData;
-  const currency = receipt.currency_code;
-  const money = (amount: number) => formatMoney(amount, currency);
-  const shareLabel = (personId: string) => (
-    isGroup ? formatPence(groupShares[personId] ?? 0) : money(shareFor(items, claims, personId, Number(receipt.subtotal), Number(receipt.service_charge)).owed)
-  );
-  const unassigned = isGroup ? items.reduce((sum, item) => ((claims[item.id] ?? []).length === 0 ? sum + lineMinor(item) : sum), 0) : 0;
-  const taxIncluded = isGroup && receiptExtrasMinor(items, receipt) === 0 && Number(receipt.tax_amount || 0) > 0;
-  const selectedItemsPence = selected
-    ? items.reduce((sum, item) => {
-        const claimants = claims[item.id] ?? [];
-        if (!claimants.includes(selected.id) || claimants.length === 0) return sum;
-        return sum + Math.floor(lineMinor(item) / claimants.length);
-      }, 0)
-    : 0;
-  const claimedSubtotalPence = items.reduce((sum, item) => {
-    const claimants = claims[item.id] ?? [];
-    return claimants.length > 0 ? sum + lineMinor(item) : sum;
-  }, 0);
-  const selectedServicePence = selected && claimedSubtotalPence > 0
-    ? allocateBillAdjustmentPence({
-        serviceChargePence: toMinorUnits(Number(receipt.service_charge || 0)),
-        discountPence: 0,
-        claimableSubtotalPence: claimedSubtotalPence,
-        previouslyClaimedSubtotalPence: 0,
-        previouslyAllocatedAdjustmentPence: 0,
-        newClaimSubtotalPence: selectedItemsPence,
-      })
-    : 0;
+  const totalLabel = moneyLabel(Number(receipt.total_amount || 0), receipt.currency_code || 'GBP');
+  const shareLabel = selected ? participantShareLabel({ isCurrentUser: selected.isYou, name: selected.fullName }) : 'YOUR SHARE';
+  const isGroup = Boolean(receipt.group_id);
 
   return (
     <NightScreen>
-      <BlurTargetView style={styles.flex}>
-      <View style={[styles.peopleBar, { paddingTop: Platform.OS === 'web' ? 88 : insets.top + Spacing.three }]}>
-        {isGroup ? (
-          <View style={styles.paidByBlock}>
-            <Text style={styles.assignHint}>Paid by</Text>
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.paidByRow}>
-              {people.map((person) => {
-                const paying = person.id === paidById;
-                return (
-                  <TouchableOpacity
-                    key={person.id}
-                    accessibilityRole="button"
-                    accessibilityState={{ selected: paying }}
-                    activeOpacity={0.85}
-                    onPress={() => {
-                      setPaidById(person.id);
-                      setSaved(false);
-                      setSaveError(null);
-                      tickHaptic();
-                    }}
-                    style={[styles.paidByPill, paying && styles.paidByPillSelected]}
-                  >
-                    <Text style={[styles.paidByText, paying && styles.paidByTextSelected]}>{person.name}</Text>
-                  </TouchableOpacity>
-                );
-              })}
-            </ScrollView>
-          </View>
+      <ScreenHeader insetsTop={insets.top} title="Assign Items" total={totalLabel} onBack={goBack} />
+      {notice ? (
+        <View style={styles.notice}>
+          <Text style={styles.noticeText}>{notice}</Text>
+        </View>
+      ) : null}
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.peopleRow}>
+        {people.map((person) => {
+          const active = person.key === selected?.key;
+          const owed = claims.filter((claim) => claimKey(claim) === person.key).reduce((sum, claim) => sum + claim.allocated_pence, 0);
+          return (
+            <Pressable
+              key={person.key}
+              accessibilityRole="button"
+              accessibilityState={{ selected: active }}
+              onPress={() => {
+                setSelectedKey(person.key);
+                tickHaptic();
+              }}
+              style={[styles.person, active && styles.personOn]}
+            >
+              <View style={[styles.initial, { borderColor: person.color }]}>
+                <Text style={[styles.initialText, { color: person.color }]}>{person.initial}</Text>
+              </View>
+              <View style={styles.personCopy}>
+                <Text style={styles.personName} numberOfLines={1}>{person.name}</Text>
+                <Text style={styles.personAmount}>{formatPence(owed)}</Text>
+              </View>
+            </Pressable>
+          );
+        })}
+        {!isGroup && me ? (
+          <Pressable accessibilityRole="button" accessibilityLabel="Add person" onPress={() => setAdding(true)} style={styles.addPerson}>
+            <Text style={styles.addPersonText}>+ Add person</Text>
+          </Pressable>
         ) : null}
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} scrollEventThrottle={32} onScroll={onPeopleScroll} contentContainerStyle={styles.peopleRow}>
-          {people.map((person) => (
-            <PersonPill
-              key={person.id}
-              person={person}
-              selected={person.id === selected?.id}
-              totalLabel={shareLabel(person.id)}
-              onPress={() => setSelectedId(person.id)}
-            />
-          ))}
-        </ScrollView>
-        <Text style={styles.assignHint}>{selected ? `Tap a line to assign it to ${selected.name}.` : 'Choose a person, then tap a line.'}</Text>
-        {isGroup ? (
-          <TouchableOpacity accessibilityRole="button" activeOpacity={0.85} onPress={splitEqually} style={styles.equalButton}>
-            <Text style={styles.equalButtonText}>Split equally</Text>
-          </TouchableOpacity>
-        ) : null}
-        {groupError ? <Text style={styles.saveError}>{groupError}</Text> : null}
-      </View>
-
-      <ScrollView contentContainerStyle={[styles.content, { paddingBottom: isGroup ? 220 : 120 }]}>
-        <Animated.View entering={FadeIn.duration(360)}>
-          {receipt.image_url ? (
-            <Image accessibilityLabel="Scanned receipt" contentFit="cover" source={{ uri: toImageUri(receipt.image_url) }} style={styles.thumbnail} />
-          ) : null}
-
-          <View style={styles.listContainer}>
-            {items.map((item) => (
-              <ReceiptLine
-                key={item.id}
-                item={item}
-                people={people}
-                claimants={claims[item.id] ?? []}
-                amountLabel={isGroup ? formatPence(lineMinor(item)) : money(Number(item.price))}
-                onPress={() => toggleClaim(item.id)}
-              />
-            ))}
-          </View>
-        </Animated.View>
       </ScrollView>
 
-      {/* NEW COMPACT FOOTER UI */}
-      <View style={[styles.compactFooterWrap, { paddingBottom: Math.max(insets.bottom, Spacing.three) }]}>
-        <Frost style={styles.compactFooter}>
-          <View style={styles.compactRow}>
-            <View style={styles.compactSummaryColumn}>
-              <Text style={styles.compactSummaryLabel}>Bill Total</Text>
-              <Text style={styles.compactSummaryValue}>{money(Number(receipt.total_amount))}</Text>
-            </View>
-            
-            <View style={styles.compactShareColumn}>
-              <Text style={styles.compactShareLabel}>{selected ? `${selected.name}'s Share` : 'Share'}</Text>
-              <Text style={styles.compactShareValue}>{selected ? shareLabel(selected.id) : money(0)}</Text>
-              {selected ? (
-                <Text style={styles.compactShareLabel}>
-                  {`Service ${formatPence(selectedServicePence)} · Total ${formatPence(selectedItemsPence + selectedServicePence)}`}
-                </Text>
-              ) : null}
-            </View>
-
-            <TouchableOpacity
-              activeOpacity={0.85}
-              onPress={() => {
-                successHaptic();
-                void shareBreakdown();
+      <ScrollView contentContainerStyle={[styles.list, { paddingBottom: footerHeight + 24 }]}>
+        <View style={styles.card}>
+          {items.map((item, index) => (
+            <ItemRow
+              key={item.id}
+              item={item}
+              claims={claims}
+              selected={selected}
+              pending={pendingItemId === item.id}
+              showDivider={index > 0}
+              onClaim={(ticks) => {
+                mediumHaptic();
+                void claimTicks(item, ticks);
               }}
-              style={styles.compactShareButton}
-            >
-              <Text style={styles.compactShareText}>Share</Text>
-            </TouchableOpacity>
-          </View>
-          {isGroup ? (
-            <View style={styles.saveBlock}>
-              {taxIncluded ? <Text style={styles.includedText}>Tax is included in the item prices</Text> : null}
-              {unassigned > 0 ? <Text style={styles.unassignedText}>{formatPence(unassigned)} still unassigned</Text> : null}
-              {saveError ? <Text style={styles.saveError}>{saveError}</Text> : null}
-              <TouchableOpacity
-                accessibilityRole="button"
-                activeOpacity={0.85}
-                disabled={saving || !paidById || members.length === 0}
-                onPress={() => {
-                  void saveSplit();
-                }}
-                style={[styles.saveButton, (saving || !paidById || members.length === 0) && styles.saveButtonDisabled]}
-              >
-                {saving ? <ActivityIndicator color={theme.colors.accentText} /> : <Text style={styles.saveButtonText}>{saved ? 'Saved' : 'Save Split'}</Text>}
-              </TouchableOpacity>
-            </View>
-          ) : null}
-        </Frost>
+              onRelease={() => {
+                mediumHaptic();
+                void releaseLatest(item);
+              }}
+            />
+          ))}
+        </View>
+      </ScrollView>
+
+      <View
+        onLayout={(event) => setFooterHeight(event.nativeEvent.layout.height)}
+        style={[styles.footer, { paddingBottom: Math.max(insets.bottom, 12) }]}
+      >
+        <View style={styles.footerCol}>
+          <Text style={styles.footerLabel}>Bill total</Text>
+          <Text style={styles.footerValue}>{totalLabel}</Text>
+        </View>
+        <View style={styles.footerCol}>
+          <Text style={styles.footerLabelAccent}>{shareLabel}</Text>
+          <Text style={styles.footerValueAccent}>{formatPence(selectedPence + adjustment)}</Text>
+          {adjustmentLabel ? <Text style={styles.footerMeta}>{adjustmentLabel}</Text> : null}
+        </View>
       </View>
 
-      </BlurTargetView>
+      {adding ? (
+        <View style={styles.sheetScrim}>
+          <View style={[styles.sheet, { paddingBottom: Math.max(insets.bottom, 16) }]}>
+            <Text style={styles.sheetTitle}>Add person</Text>
+            <TextInput
+              accessibilityLabel="Guest name"
+              autoFocus
+              placeholder="Name"
+              placeholderTextColor={theme.colors.textMuted}
+              value={draftName}
+              onChangeText={setDraftName}
+              style={styles.input}
+            />
+            <View style={styles.sheetActions}>
+              <Pressable accessibilityRole="button" onPress={() => { setAdding(false); setDraftName(''); }} style={styles.sheetSecondary}>
+                <Text style={styles.sheetSecondaryText}>Cancel</Text>
+              </Pressable>
+              <Pressable accessibilityRole="button" onPress={addGuest} style={styles.sheetPrimary}>
+                <Text style={styles.sheetPrimaryText}>Add</Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      ) : null}
     </NightScreen>
   );
 }
 
-function PersonPill({ person, selected, totalLabel, onPress }: { person: SplitPerson; selected: boolean; totalLabel: string; onPress: () => void }) {
-  const snap = useSnapScale(selected);
+function ScreenHeader({ insetsTop, title, total, onBack }: { insetsTop: number; title: string; total: string; onBack: () => void }) {
   return (
-    <SnapPressable
-      accessibilityRole="button"
-      accessibilityLabel={`${person.name}, ${totalLabel}`}
-      accessibilityState={{ selected }}
-      onPressIn={snap.onPressIn}
-      onPressOut={snap.onPressOut}
-      onPress={() => {
-        if (!selected) tickHaptic();
-        onPress();
-      }}
-      style={[styles.pillPress, snap.style]}>
-      <Frost
-        style={[
-          styles.pill,
-          selected && { borderColor: theme.colors.accent, backgroundColor: theme.colors.accentSubtle },
-        ]}>
-        <View style={[styles.pillMark, { backgroundColor: `${person.color}33`, borderColor: person.color }]}>
-          <Text style={[styles.pillInitial, { color: person.color }]} numberOfLines={1}>{person.initial}</Text>
-        </View>
-        <View style={styles.pillCopy}>
-          <Text style={styles.pillName} numberOfLines={1}>{person.name}</Text>
-          <Text style={[styles.pillTotal, selected && styles.pillTotalSelected]} numberOfLines={1}>{totalLabel}</Text>
-        </View>
-      </Frost>
-    </SnapPressable>
+    <View style={[styles.header, { paddingTop: insetsTop + 8 }]}>
+      <Pressable accessibilityRole="button" accessibilityLabel="Back" hitSlop={12} onPress={onBack} style={styles.back}>
+        <Ionicons name="chevron-back" size={22} color={theme.colors.textPrimary} />
+      </Pressable>
+      <Text style={styles.headerTitle}>{title}</Text>
+      <Text style={styles.headerTotal}>{total}</Text>
+    </View>
   );
 }
 
-function ReceiptLine({ item, people, claimants, amountLabel, onPress }: { item: Item; people: SplitPerson[]; claimants: string[]; amountLabel: string; onPress: () => void }) {
-  const names = claimants.flatMap((id) => {
-    const name = personById(people, id)?.name;
-    return name ? [name] : [];
+function ItemRow({
+  item,
+  claims,
+  selected,
+  pending,
+  showDivider,
+  onClaim,
+  onRelease,
+}: {
+  item: Item;
+  claims: BillItemClaim[];
+  selected: Participant | null;
+  pending: boolean;
+  showDivider: boolean;
+  onClaim: (ticks: number) => void;
+  onRelease: () => void;
+}) {
+  const mode = itemSplitMode(item);
+  const totalTicks = itemTotalTicks(item);
+  const claimedTicks = Math.max(0, item.claimed_ticks ?? 0);
+  const mine = selected ? claims.filter((claim) => claim.bill_item_id === item.id && claimKey(claim) === selected.key) : [];
+  const mineTicks = mine.reduce((sum, claim) => sum + claim.claimed_ticks, 0);
+  const remaining = Math.max(0, totalTicks - claimedTicks);
+  const capacity = remainingCapacityLabel({
+    mode,
+    totalTicks,
+    claimedTicks,
+    quantity: item.quantity,
+    claimantName: remaining === 0 ? latestClaimant(claims, item.id) : null,
   });
-  const snap = useSnapScale(names.join('|'));
+  const busy = pending;
 
   return (
-    <SnapPressable
-      accessibilityRole="button"
-      accessibilityLabel={
-        names.length > 0
-          ? `${item.quantity}x ${item.display_name || item.original_name}, claimed by ${names.join(', ')}`
-          : `${item.quantity}x ${item.display_name || item.original_name}, unclaimed`
-      }
-      onPressIn={snap.onPressIn}
-      onPressOut={snap.onPressOut}
-      onPress={() => {
-        mediumHaptic();
-        onPress();
-      }}
-      style={[styles.line, snap.style]}>
-      <View style={styles.lineCopy}>
-        <Text style={styles.lineName}>
-          <Text style={styles.lineQty}>{item.quantity}× </Text>
+    <View style={[styles.row, showDivider && styles.rowDivider]}>
+      <View style={styles.rowTop}>
+        <Text style={styles.itemName}>
+          <Text style={styles.itemQty}>{item.quantity}× </Text>
           {item.display_name || item.original_name}
         </Text>
-        {claimants.length > 0 ? (
-          <View style={styles.badges}>
-            {claimants.map((id) => {
-              const person = personById(people, id);
-              if (!person) return null;
-              return (
-                <Animated.View
-                  key={id}
-                  entering={FadeInRight.duration(280).springify()}
-                  style={[styles.badge, { borderColor: person.color, backgroundColor: `${person.color}22` }]}>
-                  <Text style={[styles.badgeText, { color: person.color }]}>{person.initial}</Text>
-                </Animated.View>
-              );
-            })}
-          </View>
-        ) : null}
+        <Text style={styles.itemPrice}>{formatPence(itemLinePence(item))}</Text>
       </View>
-      <Text style={styles.linePrice}>{amountLabel}</Text>
-    </SnapPressable>
+      {capacity ? <Text style={styles.capacity}>{capacity}</Text> : null}
+      {mode === 'units' && selected ? (
+        <View style={styles.stepper}>
+          <Pressable accessibilityRole="button" accessibilityLabel="Release one" disabled={busy || mineTicks <= 0} onPress={onRelease} style={styles.step}>
+            <Text style={styles.stepText}>−</Text>
+          </Pressable>
+          <Text style={styles.stepCount}>{unitCountForTicks(mineTicks)}</Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Claim one"
+            disabled={busy || remaining < TICKS_PER_UNIT}
+            onPress={() => onClaim(TICKS_PER_UNIT)}
+            style={styles.step}
+          >
+            <Text style={styles.stepText}>+</Text>
+          </Pressable>
+        </View>
+      ) : null}
+      {mode === 'single' && selected ? (
+        <View style={styles.singleRow}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={mineTicks > 0 ? 'Release claim' : 'Claim item'}
+            disabled={busy || (mineTicks === 0 && remaining <= 0)}
+            onPress={() => (mineTicks > 0 ? onRelease() : onClaim(Math.min(remaining, TICKS_PER_UNIT)))}
+            style={styles.claimButton}
+          >
+            <Text style={styles.claimButtonText}>{mineTicks > 0 ? 'Release' : 'Claim'}</Text>
+          </Pressable>
+          {([2, 3, 4] as const).map((parts) => {
+            const ticks = ticksForFraction(1, parts);
+            return (
+              <Pressable
+                key={parts}
+                accessibilityRole="button"
+                accessibilityLabel={`Split 1 of ${parts}`}
+                disabled={busy || remaining < ticks}
+                onPress={() => onClaim(ticks)}
+                style={styles.splitChip}
+              >
+                <Text style={styles.splitChipText}>{`1/${parts}`}</Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      ) : null}
+    </View>
   );
+}
+
+function latestClaimant(claims: BillItemClaim[], itemId: string): string | null {
+  const rows = claims.filter((claim) => claim.bill_item_id === itemId);
+  return rows.length > 0 ? rows[rows.length - 1].claimant_display_name : null;
+}
+
+function buildPeople(
+  me: { userId: string; displayName: string } | null,
+  members: GroupMemberProfile[],
+  guests: GuestDraft[],
+): Participant[] {
+  const people: Participant[] = [];
+  if (me) {
+    people.push({
+      key: me.userId,
+      userId: me.userId,
+      guestSessionId: null,
+      name: 'You',
+      fullName: me.displayName,
+      initial: initials(me.displayName === 'You' ? 'You' : me.displayName),
+      color: COLORS[0],
+      isYou: true,
+    });
+  }
+  members.forEach((member, index) => {
+    if (me && member.userId === me.userId) return;
+    people.push({
+      key: member.userId,
+      userId: member.userId,
+      guestSessionId: null,
+      name: member.fullName,
+      fullName: member.fullName,
+      initial: initials(member.fullName),
+      color: COLORS[(index + 1) % COLORS.length],
+      isYou: false,
+    });
+  });
+  guests.forEach((guest, index) => {
+    people.push({
+      key: `guest:${guest.guestSessionId}`,
+      userId: null,
+      guestSessionId: guest.guestSessionId,
+      name: guest.name,
+      fullName: guest.name,
+      initial: initials(guest.name),
+      color: COLORS[(people.length + index) % COLORS.length],
+      isYou: false,
+    });
+  });
+  return people;
 }
 
 const styles = StyleSheet.create({
-  flex: { flex: 1 },
-  peopleBar: { paddingBottom: Spacing.two, gap: Spacing.three },
-  peopleRow: { paddingHorizontal: Spacing.four, paddingVertical: Spacing.two, gap: Spacing.two, alignItems: 'stretch' },
-  pillPress: { width: 156, height: 64 },
-  pill: { width: 156, height: 64, flexDirection: 'row', alignItems: 'center', gap: 10, borderRadius: 18, paddingHorizontal: 12 },
-  pillMark: { width: 32, height: 32, borderRadius: 16, borderWidth: 1, alignItems: 'center', justifyContent: 'center', overflow: 'hidden' },
-  pillInitial: { fontSize: 12, lineHeight: 14, fontWeight: '700', textAlign: 'center', letterSpacing: -0.3 },
-  pillCopy: { flex: 1, minWidth: 0, justifyContent: 'center' },
-  pillName: { color: Colors.text, fontSize: 15, lineHeight: 18, fontWeight: '700', letterSpacing: -0.3 },
-  pillTotal: { marginTop: 2, color: Colors.textSecondary, fontSize: 13, lineHeight: 16, fontWeight: '600', letterSpacing: -0.1, fontVariant: ['tabular-nums'] },
-  pillTotalSelected: { color: theme.colors.accent },
-  assignHint: { color: Colors.textSecondary, fontSize: 13, letterSpacing: -0.1, paddingHorizontal: Spacing.four },
-  paidByBlock: { gap: Spacing.two },
-  paidByRow: { paddingHorizontal: Spacing.four, gap: Spacing.two },
-  paidByPill: { paddingHorizontal: 14, paddingVertical: 8, borderRadius: theme.radius.full, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.border, backgroundColor: theme.colors.surface },
-  paidByPillSelected: { borderWidth: 1, borderColor: theme.colors.accentBorder, backgroundColor: theme.colors.accentSubtle },
-  paidByText: { color: Colors.text, fontSize: 14, fontWeight: '600' },
-  paidByTextSelected: { color: theme.colors.accent },
-  equalButton: { alignSelf: 'flex-start', marginLeft: Spacing.four, paddingHorizontal: 12, paddingVertical: 8, borderRadius: theme.radius.full, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.border, backgroundColor: theme.colors.surfaceElevated },
-  equalButtonText: { color: theme.colors.accent, fontSize: 13, fontWeight: '700' },
-  saveBlock: { marginTop: Spacing.three, gap: Spacing.two },
-  saveButton: { backgroundColor: theme.colors.accent, borderRadius: theme.radius.md, minHeight: 48, alignItems: 'center', justifyContent: 'center' },
-  saveButtonDisabled: { opacity: 0.55 },
-  saveButtonText: { color: theme.colors.accentText, fontSize: 16, fontWeight: '700' },
-  saveError: { color: theme.colors.danger, fontSize: 13, fontWeight: '600', paddingHorizontal: Spacing.four },
-  includedText: { color: Colors.textSecondary, fontSize: 13, fontWeight: '600' },
-  unassignedText: { color: theme.colors.warning, fontSize: 13, fontWeight: '700', fontVariant: ['tabular-nums'] },
-  content: { paddingTop: Spacing.two },
-  thumbnail: { width: '100%', height: 168, marginBottom: Spacing.three },
-  listContainer: { paddingBottom: 24 },
-  line: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: Spacing.three, paddingHorizontal: Spacing.four, paddingVertical: Spacing.three, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.border },
-  lineCopy: { flex: 1, gap: Spacing.two },
-  lineName: { color: Colors.text, fontSize: 17, fontWeight: '700', letterSpacing: -0.3 },
-  lineQty: { color: Colors.textSecondary, fontWeight: '600' },
-  linePrice: { color: Colors.text, fontSize: 17, fontWeight: '700', letterSpacing: -0.3, fontVariant: ['tabular-nums'] },
-  badges: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.two },
-  badge: { minWidth: 28, height: 24, paddingHorizontal: Spacing.two, borderRadius: 999, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
-  badgeText: { fontSize: 12, fontWeight: '700', letterSpacing: 0.2 },
-  
-  // NEW COMPACT FOOTER STYLES
-  compactFooterWrap: { position: 'absolute', bottom: 0, left: 0, right: 0, paddingHorizontal: Spacing.four },
-  compactFooter: { borderRadius: theme.radius.xl, padding: Spacing.three, paddingHorizontal: Spacing.four, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.border, backgroundColor: theme.colors.surface },
-  compactRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-  compactSummaryColumn: { flex: 1 },
-  compactSummaryLabel: { color: Colors.textSecondary, fontSize: 11, fontWeight: '600', textTransform: 'uppercase', letterSpacing: 0.5, marginBottom: 2 },
-  compactSummaryValue: { color: Colors.text, fontSize: 16, fontWeight: '700', fontVariant: ['tabular-nums'] },
-  compactShareColumn: { flex: 1, paddingLeft: 12, borderLeftWidth: StyleSheet.hairlineWidth, borderLeftColor: theme.colors.border },
-  compactShareLabel: { color: theme.colors.accent, fontSize: 11, fontWeight: '700', textTransform: 'uppercase', letterSpacing: 0.5, marginBottom: 2 },
-  compactShareValue: { color: theme.colors.accent, fontSize: 18, fontWeight: '700', fontVariant: ['tabular-nums'] },
-  compactShareButton: { marginLeft: 16, paddingHorizontal: 20, paddingVertical: 12, borderRadius: theme.radius.full, backgroundColor: theme.colors.accent },
-  compactShareText: { color: theme.colors.accentText, fontSize: 14, fontWeight: '700' },
+  header: {
+    minHeight: 52,
+    paddingHorizontal: 16,
+    paddingBottom: 8,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  back: { width: 32, height: 32, alignItems: 'center', justifyContent: 'center' },
+  headerTitle: { flex: 1, color: theme.colors.textPrimary, fontSize: 17, fontWeight: '700', letterSpacing: -0.3 },
+  headerTotal: { color: theme.colors.textPrimary, fontSize: 16, fontWeight: '700', fontVariant: ['tabular-nums'] },
+  center: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24, gap: 8 },
+  emptyTitle: { color: theme.colors.textPrimary, fontSize: 18, fontWeight: '700', textAlign: 'center' },
+  emptyBody: { color: theme.colors.textSecondary, fontSize: 15, textAlign: 'center' },
+  notice: {
+    marginHorizontal: 16,
+    marginBottom: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 12,
+    backgroundColor: theme.colors.surface,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.08)',
+  },
+  noticeText: { color: theme.colors.textPrimary, fontSize: 14, lineHeight: 18 },
+  peopleRow: { paddingHorizontal: 16, paddingVertical: 8, gap: 8, alignItems: 'center' },
+  person: {
+    width: 148,
+    minHeight: 56,
+    borderRadius: 16,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.08)',
+    backgroundColor: theme.colors.surface,
+  },
+  personOn: { borderColor: theme.colors.accent, backgroundColor: theme.colors.accentSubtle },
+  initial: { width: 32, height: 32, borderRadius: 16, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
+  initialText: { fontSize: 12, fontWeight: '700' },
+  personCopy: { flex: 1, minWidth: 0 },
+  personName: { color: theme.colors.textPrimary, fontSize: 14, fontWeight: '700' },
+  personAmount: { color: theme.colors.textSecondary, fontSize: 13, fontWeight: '600', fontVariant: ['tabular-nums'] },
+  addPerson: {
+    minHeight: 56,
+    paddingHorizontal: 16,
+    borderRadius: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.08)',
+  },
+  addPersonText: { color: theme.colors.accent, fontSize: 14, fontWeight: '700' },
+  list: { paddingHorizontal: 16, paddingTop: 8 },
+  card: { borderRadius: 16, backgroundColor: theme.colors.surface, overflow: 'hidden' },
+  row: { paddingHorizontal: 16, paddingVertical: 14, gap: 8 },
+  rowDivider: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: 'rgba(255,255,255,0.08)' },
+  rowTop: { flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12 },
+  itemName: { flex: 1, color: theme.colors.textPrimary, fontSize: 16, fontWeight: '600' },
+  itemQty: { color: theme.colors.textSecondary, fontWeight: '600' },
+  itemPrice: { color: theme.colors.textPrimary, fontSize: 16, fontWeight: '700', fontVariant: ['tabular-nums'] },
+  capacity: { color: theme.colors.textSecondary, fontSize: 13 },
+  stepper: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  step: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.08)',
+  },
+  stepText: { color: theme.colors.textPrimary, fontSize: 20, fontWeight: '600' },
+  stepCount: { minWidth: 24, textAlign: 'center', color: theme.colors.textPrimary, fontSize: 16, fontWeight: '700', fontVariant: ['tabular-nums'] },
+  singleRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  claimButton: {
+    minHeight: 36,
+    paddingHorizontal: 14,
+    borderRadius: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: theme.colors.accent,
+  },
+  claimButtonText: { color: theme.colors.accentText, fontSize: 14, fontWeight: '700' },
+  splitChip: {
+    minHeight: 36,
+    paddingHorizontal: 12,
+    borderRadius: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.08)',
+  },
+  splitChipText: { color: theme.colors.textPrimary, fontSize: 13, fontWeight: '700', fontVariant: ['tabular-nums'] },
+  footer: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    paddingHorizontal: 16,
+    paddingTop: 12,
+    flexDirection: 'row',
+    gap: 12,
+    backgroundColor: theme.colors.canvas,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: 'rgba(255,255,255,0.08)',
+  },
+  footerCol: { flex: 1, gap: 2 },
+  footerLabel: { color: theme.colors.textMuted, fontSize: 11, fontWeight: '700', letterSpacing: 0.8, textTransform: 'uppercase' },
+  footerLabelAccent: { color: theme.colors.accent, fontSize: 11, fontWeight: '700', letterSpacing: 0.6 },
+  footerValue: { color: theme.colors.textPrimary, fontSize: 18, fontWeight: '700', fontVariant: ['tabular-nums'] },
+  footerValueAccent: { color: theme.colors.accent, fontSize: 18, fontWeight: '700', fontVariant: ['tabular-nums'] },
+  footerMeta: { color: theme.colors.textSecondary, fontSize: 12, fontVariant: ['tabular-nums'] },
+  sheetScrim: { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, backgroundColor: theme.colors.scrim, justifyContent: 'flex-end' },
+  sheet: { backgroundColor: theme.colors.surface, borderTopLeftRadius: 20, borderTopRightRadius: 20, padding: 16, gap: 12 },
+  sheetTitle: { color: theme.colors.textPrimary, fontSize: 18, fontWeight: '700' },
+  input: {
+    minHeight: 48,
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    color: theme.colors.textPrimary,
+    backgroundColor: theme.colors.surfaceElevated,
+    fontSize: 16,
+  },
+  sheetActions: { flexDirection: 'row', gap: 12 },
+  sheetSecondary: { flex: 1, minHeight: 48, borderRadius: 14, alignItems: 'center', justifyContent: 'center', borderWidth: StyleSheet.hairlineWidth, borderColor: 'rgba(255,255,255,0.08)' },
+  sheetSecondaryText: { color: theme.colors.textPrimary, fontSize: 16, fontWeight: '600' },
+  sheetPrimary: { flex: 1, minHeight: 48, borderRadius: 14, alignItems: 'center', justifyContent: 'center', backgroundColor: theme.colors.accent },
+  sheetPrimaryText: { color: theme.colors.accentText, fontSize: 16, fontWeight: '700' },
 });

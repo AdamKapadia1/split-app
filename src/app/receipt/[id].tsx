@@ -9,28 +9,32 @@ import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 
 import { AmbientScreenBackground } from '@/components/AmbientScreenBackground';
 import { AvatarBadge } from '@/components/AvatarBadge';
-import { BrushedHeroCard } from '@/components/BrushedHeroCard';
 import { GlossyButton } from '@/components/GlossyButton';
 import { MoneyText } from '@/components/MoneyText';
-import { SmokedGlassCard } from '@/components/SmokedGlassCard';
-import { SplitCountdownCard } from '@/components/SplitCountdownCard';
 import { useSplitRealtime } from '@/hooks/useSplitRealtime';
 import { useSupabaseSession } from '@/lib/use-session';
 import { groupService, type GroupMemberProfile } from '@/services/GroupService';
 import { listRecentNudgedRecipients, sendSettlementNudge } from '@/services/NotificationService';
 import { getSignedReceiptImageUrl } from '@/services/ReceiptImageService';
 import { billShareService, shareBillUrl, type SharedBill, BillShareServiceError } from '@/services/BillShareService';
-import { hostConfirmActionLabel, hostConfirmMode, hostDeductedShareCopy, publicHostLabel } from '@/utils/hostAttribution';
+import { hostConfirmMode, publicHostLabel } from '@/utils/hostAttribution';
 import { payoutService } from '@/services/PayoutService';
 import { receiptService } from '@/services/ReceiptService';
 import { theme } from '@/theme/theme';
 import type { Item, Receipt, Split } from '@/types/database.types';
 import { mapErrorToUserMessage, mapSettlementNudgeError } from '@/utils/errorMapper';
 import { logger } from '@/utils/logger';
-import { allocateByItems, extrasMinor, formatPence, toMinorUnits } from '@/utils/money';
-import { whatsAppUnclaimedSummary } from '@/utils/ledgerMath';
+import { formatPence, toMinorUnits } from '@/utils/money';
 import { parseGBPToPence, penceToPounds } from '@/utils/manualBill';
-import { receiptDiscrepancy, splitExtrasMinor } from '@/utils/receiptReconciliation';
+import { receiptDiscrepancy } from '@/utils/receiptReconciliation';
+import {
+  breakdownCaption,
+  getBreakdownRows,
+  getReceiptFooterState,
+  getReceiptStatusPill,
+  heroRemainingLabel,
+  selectionAdjustmentPreview,
+} from '@/utils/receiptViewModel';
 import { createTapId } from '@/utils/notifications';
 import { computeSplitLedger } from '@/utils/settlements';
 import { beginLocalMutation, captureEpoch, createSyncGate, finishLocalMutation, mayApplyRemoteSnapshot } from '@/utils/splitSync';
@@ -76,13 +80,7 @@ const LedgerItem = memo(function LedgerItem({
     >
       <View style={styles.itemTop}>
         <View style={styles.itemIdentity}>
-          {quantity > 1 ? (
-            <View style={styles.quantityPill}>
-              <Text style={styles.quantityText}>
-                {priceMinor % quantity === 0 ? `${quantity} × ${formatPence(priceMinor / quantity)}` : `${quantity}x`}
-              </Text>
-            </View>
-          ) : null}
+          <Text style={styles.quantityText}>{`${Math.max(1, quantity)}×`}</Text>
           <Text style={styles.itemName} numberOfLines={2}>{item.display_name || item.original_name}</Text>
         </View>
         <MoneyText amountMinor={priceMinor} size="md" color={theme.colors.textPrimary} />
@@ -120,21 +118,14 @@ export default function ReceiptLedgerScreen() {
   const [claims, setClaims] = useState<Record<string, string[]>>({});
   const [activeMemberId, setActiveMemberId] = useState<string | null>(null);
   const [paidById, setPaidById] = useState<string | null>(null);
-  const [savedShares, setSavedShares] = useState<Record<string, number>>({});
   const [nudgedRecipients, setNudgedRecipients] = useState<string[]>([]);
   const [nudgingId, setNudgingId] = useState<string | null>(null);
-  const [groupError, setGroupError] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false);
-  const [saveError, setSaveError] = useState<string | null>(null);
-  const [saved, setSaved] = useState(false);
   const [togglingSettled, setTogglingSettled] = useState(false);
   const [viewerOpen, setViewerOpen] = useState(false);
   const [signedUrl, setSignedUrl] = useState<string | null>(null);
   const [viewerError, setViewerError] = useState<string | null>(null);
   const [viewerLoading, setViewerLoading] = useState(false);
-  const [splitBasis, setSplitBasis] = useState<'items' | 'receipt'>('receipt');
-  const [tableHeadcount, setTableHeadcount] = useState(2);
-  const [serviceSplitMode, setServiceSplitMode] = useState<'proportional' | 'equal'>('proportional');
+  const [confirmedItemIds, setConfirmedItemIds] = useState<string[]>([]);
   const [adjustMode, setAdjustMode] = useState<'add' | 'edit' | null>(null);
   const [draftName, setDraftName] = useState('');
   const [draftPrice, setDraftPrice] = useState('');
@@ -150,11 +141,13 @@ export default function ReceiptLedgerScreen() {
   const [sharedOverlay, setSharedOverlay] = useState<SharedBill | null>(null);
   const [hostDisplayName, setHostDisplayName] = useState('Host');
   const selectedItemRef = useRef<Set<string>>(new Set());
-  const confirmedItemRef = useRef<Set<string>>(new Set());
   const suspendSelection = useRef(false);
   const syncGate = useRef(createSyncGate());
   const shareTokenRef = useRef<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [footerHeight, setFooterHeight] = useState(160);
+  const [inspectingTotal, setInspectingTotal] = useState(false);
   const viewerGeneration = useRef(0);
   const ledgerAlive = useRef(true);
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
@@ -223,7 +216,7 @@ export default function ReceiptLedgerScreen() {
         if (!isCurrent() || !hostClaims) return;
         setHostDisplayName(hostClaims.hostDisplayName);
         setHostConfirmedAt(hostClaims.hostConfirmedAt);
-        confirmedItemRef.current = new Set(hostClaims.claimedItemIds);
+        setConfirmedItemIds([...hostClaims.claimedItemIds].sort());
         if (suspendSelection.current) return;
         const nextSelected = new Set(hostClaims.claimedItemIds);
         selectedItemRef.current = nextSelected;
@@ -258,10 +251,8 @@ export default function ReceiptLedgerScreen() {
       if (!data.receipt.group_id) {
         setMembers([]);
         setClaims({});
-        setSavedShares({});
         setPaidById(null);
         setActiveMemberId(null);
-        setGroupError(null);
         await loadHostClaims(data.receipt.host_id);
         await loadShare(data.receipt.host_id);
         return;
@@ -284,26 +275,17 @@ export default function ReceiptLedgerScreen() {
           }
         }
         const preferred = preferredMemberId(data.receipt, roster);
-        const shareMap: Record<string, number> = {};
-        for (const split of savedSplits) {
-          if (!memberIds.has(split.user_id)) continue;
-          shareMap[split.user_id] = (shareMap[split.user_id] ?? 0) + split.amount_minor;
-        }
         setMembers(roster);
         setClaims(nextClaims);
-        setSavedShares(shareMap);
         setPaidById(preferred);
         setActiveMemberId(preferred);
-        setGroupError(null);
       } catch {
         if (!isCurrent()) return;
         logger.error('receipt', { code: 'GROUP_FAILED' });
         setMembers([]);
         setClaims({});
-        setSavedShares({});
         setPaidById(null);
         setActiveMemberId(null);
-        setGroupError('Could not load this group.');
       }
       await loadHostClaims(data.receipt.host_id);
       await loadShare(data.receipt.host_id);
@@ -352,7 +334,7 @@ export default function ReceiptLedgerScreen() {
         if (!hostClaims) return;
         setHostDisplayName(hostClaims.hostDisplayName);
         setHostConfirmedAt(hostClaims.hostConfirmedAt);
-        confirmedItemRef.current = new Set(hostClaims.claimedItemIds);
+        setConfirmedItemIds([...hostClaims.claimedItemIds].sort());
         if (suspendSelection.current) return;
         const nextSelected = new Set(hostClaims.claimedItemIds);
         selectedItemRef.current = nextSelected;
@@ -428,11 +410,7 @@ export default function ReceiptLedgerScreen() {
   const confirmHostItems = useCallback(async () => {
     if (!receiptData || confirming) return;
     if (session?.user.id !== receiptData.receipt.host_id) return;
-    const ids = receiptData.receipt.group_id
-      ? receiptData.items
-        .filter((item) => (claims[item.id] ?? []).includes(receiptData.receipt.host_id))
-        .map((item) => item.id)
-      : [...selectedItemRef.current];
+      const ids = [...selectedItemRef.current];
     beginLocalMutation(syncGate.current);
     setConfirming(true);
     try {
@@ -440,7 +418,7 @@ export default function ReceiptLedgerScreen() {
       if (!state) return;
       const next = new Set(state.claimedItemIds);
       selectedItemRef.current = next;
-      confirmedItemRef.current = next;
+      setConfirmedItemIds([...next].sort());
       suspendSelection.current = false;
       setSelectedItemIds(next);
       setHostConfirmedAt(state.hostConfirmedAt);
@@ -459,66 +437,7 @@ export default function ReceiptLedgerScreen() {
       finishLocalMutation(syncGate.current);
       setConfirming(false);
     }
-  }, [claims, confirming, receiptData, session?.user.id]);
-
-  const toggleAssignment = useCallback((itemId: string) => {
-    if (!activeMemberId || !receiptData) return;
-    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    setSaved(false);
-    setSaveError(null);
-    setClaims((current) => {
-      const existing = current[itemId] ?? [];
-      const nextIds = existing.includes(activeMemberId)
-        ? existing.filter((id) => id !== activeMemberId)
-        : [...existing, activeMemberId];
-      const next = { ...current, [itemId]: nextIds };
-      if (activeMemberId === receiptData.receipt.host_id) suspendSelection.current = true;
-      return next;
-    });
-  }, [activeMemberId, receiptData]);
-
-  const splitEqually = useCallback(() => {
-    if (!receiptData || members.length === 0) return;
-    const ids = members.map((member) => member.userId);
-    const next: Record<string, string[]> = {};
-    for (const item of receiptData.items) next[item.id] = [...ids];
-    setClaims(next);
-    setSaved(false);
-    setSaveError(null);
-    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-  }, [members, receiptData]);
-
-  const saveSplit = useCallback(async () => {
-    if (!receiptData || !paidById || members.length === 0 || saving) return;
-    const memberIds = members.map((member) => member.userId);
-    const shares = memberShares(receiptData.items, claims, memberIds, receiptData.receipt, splitBasis);
-    setSaving(true);
-    setSaveError(null);
-    setSaved(false);
-    try {
-      await receiptService.saveReceiptSplits(
-        receiptData.receipt.id,
-        paidById,
-        memberIds.map((userId) => ({
-          user_id: userId,
-          amount_minor: shares[userId] ?? 0,
-          item_ids: receiptData.items.filter((item) => (claims[item.id] ?? []).includes(userId)).map((item) => item.id),
-        })),
-      );
-      setReceiptData((current) => (
-        current ? { ...current, receipt: { ...current.receipt, paid_by: paidById } } : current
-      ));
-      setSavedShares(shares);
-      setSaved(true);
-      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-    } catch (error) {
-      logger.error('receipt', { code: 'SAVE_FAILED' });
-      setSaveError(mapErrorToUserMessage(error, 'Could not save this split.'));
-      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
-    } finally {
-      setSaving(false);
-    }
-  }, [claims, members, paidById, receiptData, saving, splitBasis]);
+  }, [confirming, receiptData, session?.user.id]);
 
   const closeViewer = useCallback(() => {
     viewerGeneration.current += 1;
@@ -582,6 +501,48 @@ export default function ReceiptLedgerScreen() {
       setShareError(message);
     } finally {
       setSharing(false);
+    }
+  }
+
+  async function copyShareLink() {
+    if (!receiptData || sharing) return;
+    setSharing(true);
+    setShareError(null);
+    try {
+      const enabled = shareEnabled && shareToken
+        ? { shareToken, shareEnabled: true as const }
+        : await billShareService.enableBillShare(receiptData.receipt.id);
+      shareTokenRef.current = enabled.shareToken;
+      setShareToken(enabled.shareToken);
+      setShareEnabled(true);
+      await Clipboard.setStringAsync(shareBillUrl(enabled.shareToken));
+      Alert.alert('Link copied', 'Send it to anyone at the table.');
+    } catch (error) {
+      const message = error instanceof BillShareServiceError
+        ? error.message
+        : mapErrorToUserMessage(error, 'Could not copy the share link.');
+      setShareError(message);
+    } finally {
+      setSharing(false);
+    }
+  }
+
+  async function saveTableSettings(headcount: number, mode: 'proportional' | 'equal') {
+    if (!receiptData) return;
+    const previous = receiptData.receipt;
+    setReceiptData((current) => (
+      current
+        ? { ...current, receipt: { ...current.receipt, table_headcount: headcount, service_split_mode: mode } }
+        : current
+    ));
+    try {
+      await receiptService.updateSplitSettings(receiptData.receipt.id, {
+        tableHeadcount: headcount,
+        serviceSplitMode: mode,
+      });
+    } catch (error) {
+      setReceiptData((current) => (current ? { ...current, receipt: previous } : current));
+      setShareError(mapErrorToUserMessage(error, 'Could not save split settings.'));
     }
   }
 
@@ -655,11 +616,6 @@ export default function ReceiptLedgerScreen() {
   const liveParticipants = sharedOverlay && Array.isArray(sharedOverlay.participants) ? sharedOverlay.participants : [];
   const isGroup = Boolean(receipt.group_id);
   const people = members.map((member) => toAssignee(member));
-  const activeMember = people.find((person) => person.id === activeMemberId) ?? null;
-  const memberIds = members.map((member) => member.userId);
-  const shares = isGroup ? memberShares(items, claims, memberIds, receipt, splitBasis) : {};
-  const unassigned = isGroup ? unassignedMinor(items, claims) : 0;
-  const isTaxIncluded = receiptExtrasMinor(items, receipt) === 0 && Number(receipt.tax_amount || 0) > 0;
   const merchantName = receipt.restaurant_name || receipt.merchant_name || 'Ledger';
   const receiptDate = new Date(receipt.created_at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
   const lineTotalMinor = items.reduce((sum, item) => sum + lineMinor(item), 0);
@@ -668,19 +624,8 @@ export default function ReceiptLedgerScreen() {
   const differenceLabel = discrepancy.differenceMinor > 0
     ? `${formatPence(discrepancy.differenceMinor)} short of the receipt`
     : `${formatPence(Math.abs(discrepancy.differenceMinor))} over the receipt`;
-  const assignedMinor = Math.max(0, lineTotalMinor - unassigned);
-  const progress = Math.min(100, Math.round((assignedMinor / Math.max(1, lineTotalMinor)) * 100));
-  const blocked = isGroup && unassigned > 0;
-  const saveLabel = blocked
-    ? `${formatPence(unassigned)} left to assign`
-    : saved
-      ? 'Split Saved ✓'
-      : 'Save Split';
-  const saveDisabled = saving || blocked || !paidById || members.length === 0;
   const viewerIsHost = session?.user.id === receipt.host_id;
-  const hostPreviewIds = isGroup
-    ? items.filter((item) => (claims[item.id] ?? []).includes(receipt.host_id)).map((item) => item.id)
-    : [...selectedItemIds];
+  const hostPreviewIds = viewerIsHost ? [...selectedItemIds] : [];
   const hostParticipantId = sharedOverlay?.participants.find((person) => person.isHost)?.id ?? receipt.host_id;
   const ledgerClaims = (sharedOverlay?.items ?? []).flatMap((item) => (
     item.claimedBy.map((person) => ({ itemId: item.id, participantId: person.id }))
@@ -701,22 +646,63 @@ export default function ReceiptLedgerScreen() {
   });
   const confirmedSelection = isGroup
     ? (sharedOverlay?.items ?? []).filter((item) => item.claimedBy.some((person) => person.isHost)).map((item) => item.id).sort().join(',')
-    : [...confirmedItemRef.current].sort().join(',');
+    : confirmedItemIds.join(',');
   const previewSelection = [...hostPreviewIds].sort().join(',');
   const hostMode = hostConfirmMode({
     confirmed: Boolean(hostConfirmedAt ?? sharedOverlay?.bill.hostConfirmedAt),
     selectedCount: hostPreviewIds.length,
     dirty: previewSelection !== confirmedSelection,
   });
-  const hostActionAmount = hostMode === 'update' ? splitLedger.hostPendingPreviewPence : splitLedger.hostConfirmedPence;
-  const hostActionLabel = hostConfirmActionLabel(formatPence(hostActionAmount), hostMode);
   const headerSettled = Boolean(receipt.settled_at) || receipt.status === 'settled' || splitLedger.isAllSettled;
+  const variancePence = receipt.variance_pence ?? 0;
+  const reconciliationStatus = receipt.reconciliation_status ?? null;
+  const needsReview = reconciliationStatus === 'NEEDS_HOST_REVIEW' || variancePence !== 0;
+  const servicePence = receipt.service_charge_pence ?? toMinorUnits(Number(receipt.service_charge || 0));
+  const discountPence = receipt.discount_pence ?? 0;
+  const selectedPence = hostPreviewIds.reduce((sum, itemId) => {
+    const item = items.find((row) => row.id === itemId);
+    return sum + (item ? lineMinor(item) : 0);
+  }, 0);
+  const adjustmentPreview = selectionAdjustmentPreview({
+    servicePence,
+    discountPence,
+    claimablePence: Math.max(lineTotalMinor, 0),
+    selectedPence,
+  });
+  const statusPill = getReceiptStatusPill({
+    settled: headerSettled,
+    variancePence,
+    reconciliationStatus,
+    remainingPence: splitLedger.remainingToSplitPence,
+  });
+  const footerState = getReceiptFooterState({
+    settled: headerSettled,
+    selectedCount: hostPreviewIds.length,
+    hasUnconfirmedChanges: viewerIsHost && (hostMode === 'confirm' || hostMode === 'update'),
+    shareLinkShared: shareEnabled,
+    confirmAmountLabel: formatPence(hostMode === 'update' ? splitLedger.hostPendingPreviewPence : splitLedger.hostConfirmedPence),
+    adjustmentPreview,
+    viewerIsHost,
+  });
+  const showHeroShare = !headerSettled && !footerState.buttons.some((button) => button.id === 'share');
+  const tableHeadcount = typeof receipt.table_headcount === 'number' && receipt.table_headcount >= 1 ? receipt.table_headcount : 2;
+  const serviceSplitMode = receipt.service_split_mode === 'equal' ? 'equal' : 'proportional';
+  const showTableChip = items.some((item) => item.split_mode === 'table_shared') || serviceSplitMode === 'equal';
+  const breakdownRows = getBreakdownRows({
+    subtotalPence: toMinorUnits(Number(receipt.subtotal || 0)),
+    taxPence: toMinorUnits(Number(receipt.tax_amount || 0)),
+    servicePence,
+    discountPence,
+    tipPence: toMinorUnits(Number(receipt.tip_amount || 0)),
+    totalPence: receiptTotalMinor,
+  });
+  const payerName = publicHostLabel(hostDisplayName);
+  const claimedProgress = splitLedger.itemsTotal === 0 ? 0 : Math.round((splitLedger.itemsClaimed / splitLedger.itemsTotal) * 100);
 
   async function refreshSubtotal(nextItems: Item[]) {
     const nextMinor = nextItems.reduce((sum, item) => sum + lineMinor(item), 0);
     const updated = await receiptService.updateReceiptTotals(receipt.id, { subtotal: penceToPounds(nextMinor) });
     setReceiptData((current) => current ? { ...current, receipt: { ...current.receipt, ...updated }, items: nextItems } : current);
-    setSaved(false);
   }
 
   async function commitAdjustment() {
@@ -833,61 +819,20 @@ export default function ReceiptLedgerScreen() {
             <Text style={styles.headerTitle} numberOfLines={1}>{merchantName}</Text>
             <Text style={styles.headerDate} numberOfLines={1}>{receiptDate}</Text>
           </View>
-          <View style={styles.headerTrail}>
-            <MoneyText amountMinor={toMinorUnits(Number(receipt.total_amount || 0))} size="sm" color={theme.colors.textPrimary} />
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={headerSettled ? 'Settled' : 'Mark Settled'}
-              accessibilityState={{ busy: togglingSettled }}
-              disabled={togglingSettled}
-              onPress={headerSettled ? (receipt.settled_at ? askReopen : () => { void commitSettled(true); }) : askMarkSettled}
-              style={({ pressed }) => [
-                styles.settlePill,
-                headerSettled ? styles.settlePillDone : null,
-                pressed && !headerSettled && styles.settlePillPressed,
-              ]}
-            >
-              {togglingSettled ? (
-                <ActivityIndicator size="small" color={headerSettled ? '#FFFFFF' : theme.colors.textPrimary} />
-              ) : (
-                <>
-                  <Ionicons
-                    name={headerSettled ? 'checkmark-circle' : 'checkmark-circle-outline'}
-                    size={14}
-                    color={headerSettled ? '#FFFFFF' : theme.colors.positive}
-                  />
-                  <Text style={[styles.settlePillText, headerSettled && styles.settlePillTextDone]}>
-                    {headerSettled ? 'Settled' : 'Mark Settled'}
-                  </Text>
-                </>
-              )}
-            </Pressable>
-          </View>
-        </View>
-        {isGroup ? (
-          <View style={styles.progressTrack}>
-            <View
-              style={[
-                styles.progressFill,
-                {
-                  width: `${progress}%`,
-                  backgroundColor: unassigned === 0 ? theme.colors.positive : theme.colors.accent,
-                },
-              ]}
-            />
-          </View>
-        ) : null}
-        <View style={[styles.trustPill, discrepancy.matches ? styles.trustPillMatched : styles.trustPillReview]}>
-          <Text style={styles.trustPillText}>
-            {discrepancy.matches
-              ? `Matched to ${formatPence(receiptTotalMinor)} ✓`
-              : `${formatPence(Math.abs(discrepancy.differenceMinor))} difference — check highlighted row`}
-          </Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Split settings"
+            hitSlop={12}
+            onPress={() => setSettingsOpen(true)}
+            style={styles.settingsButton}
+          >
+            <Ionicons name="ellipsis-horizontal" size={20} color={theme.colors.textPrimary} />
+          </Pressable>
         </View>
       </SafeAreaView>
 
       <ScrollView
-        contentContainerStyle={styles.scrollContent}
+        contentContainerStyle={[styles.scrollContent, { paddingBottom: footerHeight + 24 }]}
         showsVerticalScrollIndicator={false}
         refreshControl={(
           <RefreshControl
@@ -901,88 +846,58 @@ export default function ReceiptLedgerScreen() {
           />
         )}
       >
-        <View style={styles.reviewCard}>
-          <Text style={styles.metaLabel}>People</Text>
-          <View style={styles.headcountRow}>
-            {[2, 3, 4, 5, 6, 7].map((count) => (
-              <Pressable
-                key={count}
-                accessibilityRole="button"
-                accessibilityState={{ selected: tableHeadcount === count }}
-                onPress={() => setTableHeadcount(count)}
-                style={[styles.headcountPill, tableHeadcount === count && styles.headcountPillOn]}
-              >
-                <Text style={styles.headcountText}>{count}</Text>
-              </Pressable>
-            ))}
+        <View style={styles.heroCard}>
+          <Text style={styles.heroMeta}>{`Total ${formatPence(receiptTotalMinor)} · Paid by ${payerName}`}</Text>
+          {showTableChip ? <Text style={styles.tableChip}>{`Table of ${Math.max(tableHeadcount, 2)}`}</Text> : null}
+          <View style={styles.heroFigureRow}>
+            <Text style={styles.heroFigure}>{heroRemainingLabel(headerSettled ? 0 : splitLedger.remainingToSplitPence)}</Text>
             <Pressable
               accessibilityRole="button"
-              accessibilityState={{ selected: tableHeadcount >= 8 }}
-              onPress={() => setTableHeadcount(Math.max(8, members.length || 8))}
-              style={[styles.headcountPill, tableHeadcount >= 8 && styles.headcountPillOn]}
+              accessibilityLabel={statusPill.label}
+              disabled={statusPill.tone !== 'warning'}
+              onPress={() => {
+                if (statusPill.tone === 'warning') setInspectingTotal(true);
+              }}
+              style={[
+                styles.statusPill,
+                statusPill.tone === 'warning' ? styles.statusPillWarning : statusPill.tone === 'settled' ? styles.statusPillSettled : styles.statusPillNeutral,
+              ]}
             >
-              <Text style={styles.headcountText}>8+</Text>
+              <Text
+                style={[
+                  styles.statusPillText,
+                  statusPill.tone === 'warning' ? styles.statusPillTextWarning : statusPill.tone === 'settled' ? styles.statusPillTextSettled : styles.statusPillTextNeutral,
+                ]}
+              >
+                {statusPill.label}
+              </Text>
             </Pressable>
           </View>
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => setServiceSplitMode((mode) => (mode === 'proportional' ? 'equal' : 'proportional'))}
-          >
-            <Text style={styles.metaLabel}>
-              {`Service charge — auto-split ${serviceSplitMode === 'equal' ? 'equally' : 'proportionally'}`}
-            </Text>
-          </Pressable>
+          <View style={styles.progressTrackWide}>
+            <View style={[styles.progressFillWide, { width: `${headerSettled ? 100 : claimedProgress}%` }]} />
+          </View>
+          <View style={styles.progressMetaRow}>
+            <Text style={styles.progressMeta}>{`${splitLedger.itemsClaimed} of ${splitLedger.itemsTotal} items claimed`}</Text>
+            <Text style={styles.progressMeta}>{`${formatPence(splitLedger.remainingOwedToHostPence)} owed to ${payerName}`}</Text>
+          </View>
+          {showHeroShare ? (
+            <Pressable accessibilityRole="button" accessibilityLabel="Share split link" disabled={sharing} onPress={() => { void shareSplit(); }} style={styles.heroShare}>
+              <Text style={styles.heroShareText}>{sharing ? 'Sharing…' : 'Share Split Link'}</Text>
+            </Pressable>
+          ) : null}
         </View>
-        <GlossyButton
-          variant="iris"
-          icon="share-outline"
-          label="Share Split Link"
-          accessibilityLabel="Share split link"
-          loading={sharing}
-          disabled={sharing}
-          onPress={() => { void shareSplit(); }}
-          style={styles.shareButton}
-        />
-        {shareEnabled ? (
-          <Pressable accessibilityRole="button" accessibilityLabel="Revoke share link" disabled={revoking} onPress={askRevokeShare} style={styles.shareStatus}>
-            {revoking ? <ActivityIndicator color={theme.colors.textSecondary} /> : (
-              <Text style={styles.shareStatusText}>Link active · Revoke</Text>
-            )}
+        {needsReview ? (
+          <Pressable accessibilityRole="button" accessibilityLabel="Inspect bill total" onPress={() => setInspectingTotal(true)} style={styles.reviewBanner}>
+            <Text style={styles.reviewBannerText}>Totals need a host check before this bill is shared.</Text>
           </Pressable>
         ) : null}
         {shareError ? <Text style={styles.errorText}>{shareError}</Text> : null}
-        <SplitCountdownCard
-          ledger={splitLedger}
-          hostName={publicHostLabel(hostDisplayName)}
-          reconciled={sharedOverlay ? sharedOverlay.bill.isReconciled : discrepancy.matches}
-        />
-        {viewerIsHost && hostMode === 'settled' ? (
-          <View style={styles.hostSettled}>
-            <Text style={styles.hostSettledTitle}>{hostDeductedShareCopy(formatPence(splitLedger.hostConfirmedPence)).title}</Text>
-            <Text style={styles.hostSettledBody}>{hostDeductedShareCopy(formatPence(splitLedger.hostConfirmedPence)).subtitle}</Text>
-          </View>
-        ) : null}
         {payoutHint ? (
           <View style={styles.payoutHint}>
             <Text style={styles.payoutHintText}>Payout details are optional. Add a Monzo, Revolut, or bank account in Settings whenever you want friends to pay you in one tap.</Text>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Dismiss payout reminder"
-              hitSlop={8}
-              onPress={() => setPayoutHint(false)}
-              style={styles.payoutHintDismiss}
-            >
+            <Pressable accessibilityRole="button" accessibilityLabel="Dismiss payout reminder" hitSlop={8} onPress={() => setPayoutHint(false)} style={styles.payoutHintDismiss}>
               <Ionicons name="close" size={14} color={theme.colors.textSecondary} />
             </Pressable>
-          </View>
-        ) : null}
-        {liveParticipants.length > 0 ? (
-          <View style={styles.liveShare}>
-            {liveParticipants.map((person) => (
-              <Text key={person.id} style={styles.liveShareText}>
-                {person.displayName} · {formatPence(person.amountOwedPence)} · {person.isPaid ? 'Paid' : 'Unpaid'}
-              </Text>
-            ))}
           </View>
         ) : null}
         {receipt.image_path ? (
@@ -995,130 +910,18 @@ export default function ReceiptLedgerScreen() {
               void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
               void openOriginal(imagePath);
             }}
-            style={({ pressed }) => [styles.originalButton, pressed && styles.originalButtonPressed]}
+            style={styles.quietLink}
           >
-            <Ionicons name="receipt-outline" size={18} color={theme.colors.textPrimary} />
-            <Text style={styles.originalButtonText}>View Original Receipt</Text>
+            <Text style={styles.quietLinkText}>View original receipt</Text>
           </Pressable>
         ) : null}
-
         {receipt.website ? (
-          <Pressable
-            accessibilityRole="link"
-            onPress={() => Linking.openURL(receipt.website!.startsWith('http') ? receipt.website! : `https://${receipt.website}`)}
-            style={styles.bookLink}
-          >
-            <Text style={styles.bookLinkText}>Book again</Text>
+          <Pressable accessibilityRole="link" onPress={() => Linking.openURL(receipt.website!.startsWith('http') ? receipt.website! : `https://${receipt.website}`)} style={styles.quietLink}>
+            <Text style={styles.quietLinkText}>Book again</Text>
           </Pressable>
         ) : null}
 
-        {isGroup ? (
-          <View>
-            <View style={styles.block}>
-              <Text style={[styles.sectionLabel, styles.paidLabel]}>Paid by</Text>
-              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.pillScroller}>
-                {people.map((person) => {
-                  const selected = person.id === paidById;
-                  return (
-                    <Pressable
-                      key={person.id}
-                      accessibilityRole="button"
-                      accessibilityState={{ selected }}
-                      onPress={() => {
-                        setPaidById(person.id);
-                        setSaved(false);
-                        setSaveError(null);
-                        void Haptics.selectionAsync();
-                      }}
-                      style={[styles.paidPill, selected && styles.paidPillSelected]}
-                    >
-                      <Text style={[styles.paidPillText, selected && styles.paidPillTextSelected]}>{person.name}</Text>
-                    </Pressable>
-                  );
-                })}
-              </ScrollView>
-            </View>
-
-            <View style={styles.assignBlock}>
-              <View style={styles.assignHeader}>
-                <Text style={styles.sectionLabel}>Assign to</Text>
-                <Pressable
-                  accessibilityRole="button"
-                  onPress={splitEqually}
-                  style={({ pressed }) => [styles.equalPill, pressed && styles.equalPillPressed]}
-                >
-                  <Text style={styles.equalText}>Split equally</Text>
-                </Pressable>
-              </View>
-              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.memberScroller}>
-                {people.map((person) => {
-                  const selected = person.id === activeMemberId;
-                  const share = shares[person.id] ?? 0;
-                  const creditorId = paidById ?? receipt.host_id;
-                  const alreadyNudged = nudgedRecipients.includes(person.id);
-                  const showNudge = session?.user.id === receipt.host_id
-                    && !receipt.settled_at
-                    && person.id !== session.user.id
-                    && person.id !== creditorId
-                    && (savedShares[person.id] ?? 0) > 0;
-                  return (
-                    <View key={person.id} style={styles.memberSlot}>
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel={`${person.name}, ${formatPence(share)}`}
-                        accessibilityState={{ selected }}
-                        onPress={() => {
-                          setActiveMemberId(person.id);
-                          void Haptics.selectionAsync();
-                        }}
-                        style={[styles.memberCard, selected ? styles.memberCardActive : styles.memberCardIdle]}
-                      >
-                        <AvatarBadge name={person.name} userId={person.id} size={28} active={selected} />
-                        <View style={styles.memberCopy}>
-                          <Text style={styles.memberName} numberOfLines={1}>{person.name}</Text>
-                          <MoneyText
-                            amountMinor={share}
-                            size="sm"
-                            color={share > 0 ? theme.colors.textPrimary : theme.colors.textSecondary}
-                          />
-                        </View>
-                      </Pressable>
-                      {showNudge ? (
-                        <Pressable
-                          accessibilityRole="button"
-                          accessibilityLabel={alreadyNudged ? 'Nudged' : `Nudge ${person.name}`}
-                          accessibilityState={{ disabled: alreadyNudged || nudgingId !== null, busy: nudgingId === person.id }}
-                          disabled={alreadyNudged || nudgingId !== null}
-                          onPress={() => {
-                            void sendNudge(person.id);
-                          }}
-                          style={({ pressed }) => [
-                            styles.nudgePill,
-                            alreadyNudged && styles.nudgePillDone,
-                            pressed && !alreadyNudged && styles.nudgePillPressed,
-                          ]}
-                        >
-                          {nudgingId === person.id ? (
-                            <ActivityIndicator size="small" color={theme.colors.accentText} />
-                          ) : (
-                            <Text style={[styles.nudgePillText, alreadyNudged && styles.nudgePillTextDone]}>{alreadyNudged ? 'Nudged' : 'Nudge'}</Text>
-                          )}
-                        </Pressable>
-                      ) : null}
-                    </View>
-                  );
-                })}
-              </ScrollView>
-            </View>
-
-            <Text style={styles.assignHint}>
-              {activeMember ? `Tap any item below to assign it to ${activeMember.name}` : 'Choose a person, then tap a line.'}
-            </Text>
-            {groupError ? <Text style={styles.errorText}>{groupError}</Text> : null}
-          </View>
-        ) : null}
-
-        {!discrepancy.matches ? (
+        {inspectingTotal ? (
           <View style={styles.reconcile}>
             <Text style={styles.reconcileTitle}>Lines and total do not match</Text>
             <Text style={styles.reconcileBody}>
@@ -1130,24 +933,6 @@ export default function ReceiptLedgerScreen() {
               </Pressable>
               <Pressable accessibilityRole="button" accessibilityLabel="Edit an item price" onPress={() => { setAdjustMode('edit'); setAdjustError(null); }} style={styles.reconcileChip}>
                 <Text style={styles.reconcileChipText}>Edit price</Text>
-              </Pressable>
-            </View>
-            <View style={styles.reconcileActions}>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityState={{ selected: splitBasis === 'items' }}
-                onPress={() => { setSplitBasis('items'); setSaved(false); }}
-                style={[styles.reconcileChip, splitBasis === 'items' && styles.reconcileChipOn]}
-              >
-                <Text style={[styles.reconcileChipText, splitBasis === 'items' && styles.reconcileChipTextOn]}>Split itemised sum</Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityState={{ selected: splitBasis === 'receipt' }}
-                onPress={() => { setSplitBasis('receipt'); setSaved(false); }}
-                style={[styles.reconcileChip, splitBasis === 'receipt' && styles.reconcileChipOn]}
-              >
-                <Text style={[styles.reconcileChipText, splitBasis === 'receipt' && styles.reconcileChipTextOn]}>Split receipt total</Text>
               </Pressable>
             </View>
             {adjustMode === 'edit' ? (
@@ -1194,135 +979,187 @@ export default function ReceiptLedgerScreen() {
           </View>
         ) : null}
 
-        <SmokedGlassCard style={styles.ledger}>
+        <Text style={styles.sectionHeading}>Items</Text>
+        <View style={styles.ledgerCard}>
           {items.map((item, index) => {
             const assigned = people.filter((person) => (claims[item.id] ?? []).includes(person.id));
             const guests = (sharedOverlay?.items.find((row) => row.id === item.id)?.claimedBy ?? [])
               .filter((person) => !assigned.some((member) => member.id === person.userId || member.id === person.id))
               .map((person) => ({ id: person.id, name: person.displayName }));
-            const highlighted = isGroup
-              ? (claims[item.id] ?? []).includes(activeMemberId ?? '')
-              : selectedItemIds.has(item.id);
+            const highlighted = selectedItemIds.has(item.id);
             return (
               <View key={item.id}>
                 {index > 0 ? <View style={styles.itemDivider} /> : null}
                 <LedgerItem
                   item={item}
-                  priceMinor={isGroup ? lineMinor(item) : toMinorUnits(Number(item.price))}
-                  highlighted={highlighted && !isGroup}
+                  priceMinor={lineMinor(item)}
+                  highlighted={highlighted}
                   assignees={[...assigned, ...guests]}
                   activeMemberId={activeMemberId}
-                  onToggle={isGroup ? toggleAssignment : toggleItem}
+                  onToggle={viewerIsHost && !headerSettled ? toggleItem : () => undefined}
                 />
               </View>
             );
           })}
+        </View>
 
-          </SmokedGlassCard>
-        <BrushedHeroCard tone="iris" style={styles.totalCard} contentStyle={styles.footer}>
-            <View style={styles.totalRow}>
-              <Text style={styles.metaLabel}>Subtotal</Text>
-              <MoneyText amountMinor={toMinorUnits(Number(receipt.subtotal || 0))} size="sm" color={theme.colors.textSecondary} />
+        {liveParticipants.length > 0 ? (
+          <View>
+            <Text style={styles.sectionHeading}>Settlements</Text>
+            <View style={styles.ledgerCard}>
+              {liveParticipants.map((person, index) => {
+                const owed = person.amountOwedPence;
+                const creditorId = paidById ?? receipt.host_id;
+                const showNudge = viewerIsHost
+                  && !person.isHost
+                  && !headerSettled
+                  && person.userId
+                  && person.userId !== session?.user.id
+                  && person.userId !== creditorId
+                  && owed > 0;
+                const alreadyNudged = person.userId ? nudgedRecipients.includes(person.userId) : false;
+                return (
+                  <View key={person.id} style={[styles.settlementRow, index > 0 && styles.itemDivider]}>
+                    <View style={styles.settlementIdentity}>
+                      <AvatarBadge name={person.displayName} userId={person.userId ?? person.id} size={28} active={person.isHost} />
+                      <View style={styles.settlementCopy}>
+                        <Text style={styles.settlementName} numberOfLines={1}>{person.displayName}</Text>
+                        <Text style={styles.settlementAmount}>{formatPence(owed)}</Text>
+                      </View>
+                    </View>
+                    <View style={[styles.settlementPill, person.isPaid || person.isHost ? styles.settlementPillPaid : styles.settlementPillOwes]}>
+                      <Text style={styles.settlementPillText}>{person.isPaid || person.isHost ? 'Paid' : `Owes ${formatPence(owed)}`}</Text>
+                    </View>
+                    {showNudge && person.userId ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={alreadyNudged ? 'Nudged' : `Nudge ${person.displayName}`}
+                        disabled={alreadyNudged || nudgingId !== null}
+                        onPress={() => { void sendNudge(person.userId as string); }}
+                        style={styles.nudgeText}
+                      >
+                        <Text style={styles.nudgeTextLabel}>{nudgingId === person.userId ? 'Sending' : alreadyNudged ? 'Nudged' : 'Nudge'}</Text>
+                      </Pressable>
+                    ) : null}
+                  </View>
+                );
+              })}
             </View>
-            <View style={styles.totalRow}>
-              <Text style={styles.metaLabel}>{isTaxIncluded ? 'Tax included' : 'Tax'}</Text>
-              <MoneyText amountMinor={toMinorUnits(Number(receipt.tax_amount || 0))} size="sm" color={theme.colors.textSecondary} />
+          </View>
+        ) : null}
+
+        <Text style={styles.sectionHeading}>Breakdown</Text>
+        <View style={styles.ledgerCard}>
+          {breakdownRows.map((row) => (
+            <View key={row.label} style={styles.breakdownRow}>
+              <Text style={[styles.breakdownLabel, row.emphasis && styles.breakdownLabelStrong]}>{row.label}</Text>
+              <Text style={[styles.breakdownAmount, row.emphasis && styles.breakdownAmountStrong]}>{formatPence(row.pence)}</Text>
             </View>
-            <View style={styles.totalRow}>
-              <Text style={styles.metaLabel}>Service Charge</Text>
-              <MoneyText amountMinor={toMinorUnits(Number(receipt.service_charge || 0))} size="sm" color={theme.colors.textSecondary} />
-            </View>
-            {Number(receipt.tip_amount) > 0 ? (
-              <View style={styles.totalRow}>
-                <Text style={styles.metaLabel}>Tip</Text>
-                <MoneyText amountMinor={toMinorUnits(Number(receipt.tip_amount))} size="sm" color={theme.colors.textSecondary} />
-              </View>
-            ) : null}
-            <View style={styles.grandRow}>
-              <Text style={styles.grandLabel}>Total</Text>
-              <MoneyText amountMinor={toMinorUnits(Number(receipt.total_amount || 0))} size="lg" color={theme.colors.textPrimary} />
-            </View>
-            {unassigned > 0 ? (
-              <View style={styles.totalRow}>
-                <Text style={styles.unassignedLabel}>Unassigned</Text>
-                <MoneyText amountMinor={unassigned} size="sm" color={theme.colors.warning} />
-              </View>
-            ) : null}
-        </BrushedHeroCard>
+          ))}
+          <Text style={styles.breakdownCaption}>{breakdownCaption(reconciliationStatus)}</Text>
+        </View>
       </ScrollView>
 
-      <View style={[styles.bottomBar, { paddingBottom: Math.max(insets.bottom, 12) }]}>
-        {saveError ? <Text style={styles.barError}>{saveError}</Text> : null}
-        {viewerIsHost && hostMode === 'confirm-none' ? (
+      <View
+        onLayout={(event) => setFooterHeight(event.nativeEvent.layout.height)}
+        style={[styles.bottomBar, { paddingBottom: Math.max(insets.bottom, 12) }]}
+      >
+        {footerState.adjustmentPreview ? <Text style={styles.adjustmentPreview}>{footerState.adjustmentPreview}</Text> : null}
+        {footerState.buttons.map((button) => (
           <GlossyButton
-            variant="glass"
-            label={hostActionLabel}
-            accessibilityLabel={hostActionLabel}
-            loading={confirming}
-            disabled={confirming}
-            onPress={() => { void confirmHostItems(); }}
-            style={styles.cta}
-          />
-        ) : null}
-        {viewerIsHost && (hostMode === 'confirm' || hostMode === 'update') ? (
-          <GlossyButton
-            variant="iris"
-            label={hostActionLabel}
-            accessibilityLabel={hostActionLabel}
-            loading={confirming}
-            disabled={confirming}
-            onPress={() => { void confirmHostItems(); }}
-            style={styles.cta}
-          />
-        ) : null}
-        {isGroup ? (
-          <GlossyButton
-            variant="glass"
-            label={saveLabel}
-            labelColor={blocked ? theme.colors.warning : saved ? theme.colors.positive : undefined}
-            loading={saving}
-            disabled={saveDisabled}
-            dimWhenDisabled={!blocked}
-            accessibilityLabel={saveLabel}
+            key={button.id}
+            variant={button.role === 'primary' ? 'iris' : 'glass'}
+            label={button.label}
+            accessibilityLabel={button.label}
+            loading={(button.id === 'confirm' || button.id === 'confirm-none') ? confirming : button.id === 'share' ? sharing : false}
+            disabled={button.id === 'assign' && items.length === 0}
             onPress={() => {
-              void saveSplit();
+              if (button.id === 'confirm' || button.id === 'confirm-none') {
+                void confirmHostItems();
+                return;
+              }
+              if (button.id === 'share') {
+                void shareSplit();
+                return;
+              }
+              if (button.id === 'assign') {
+                if (!receiptId || items.length === 0) return;
+                router.push({ pathname: '/split', params: { id: receiptId } });
+                return;
+              }
+              goBack();
             }}
             style={styles.cta}
           />
-        ) : null}
-        {items.length === 0 ? (
-          <Text style={styles.continueHelper}>Add at least one item before splitting.</Text>
-        ) : null}
-        <GlossyButton
-          variant={viewerIsHost && (hostMode === 'confirm' || hostMode === 'update') ? 'glass' : 'iris'}
-          label="Continue to Split"
-          disabled={items.length === 0}
-          onPress={() => {
-            if (!receiptId || items.length === 0) return;
-            router.push({ pathname: '/split', params: { id: receiptId } });
-          }}
-          style={styles.cta}
-        />
-        {viewerIsHost && isGroup ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Nudge group"
-            onPress={() => {
-              const openItems = items
-                .filter((item) => (claims[item.id] ?? []).length === 0)
-                .map((item) => item.display_name || item.original_name);
-              const message = whatsAppUnclaimedSummary(merchantName, openItems);
-              void Clipboard.setStringAsync(message);
-              void Share.share({ message });
-            }}
-            style={styles.continueLink}
-          >
-            <Text style={styles.continueLinkText}>
-              {`Nudge group · ${formatPence(assignedMinor)} / ${formatPence(lineTotalMinor)} claimed`}
-            </Text>
-          </Pressable>
-        ) : null}
+        ))}
       </View>
+      <Modal visible={settingsOpen} animationType="slide" transparent statusBarTranslucent onRequestClose={() => setSettingsOpen(false)}>
+        <View style={styles.sheetScrim}>
+          <Pressable accessibilityRole="button" accessibilityLabel="Close split settings" style={StyleSheet.absoluteFill} onPress={() => setSettingsOpen(false)} />
+          <View style={[styles.sheet, { paddingBottom: Math.max(insets.bottom, 16) }]}>
+            <Text style={styles.sheetTitle}>Split settings</Text>
+            <Text style={styles.sheetLabel}>People at table</Text>
+            <View style={styles.headcountRow}>
+              {[2, 3, 4, 5, 6, 7].map((count) => (
+                <Pressable
+                  key={count}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: tableHeadcount === count }}
+                  onPress={() => { void saveTableSettings(count, serviceSplitMode); }}
+                  style={[styles.headcountPill, tableHeadcount === count && styles.headcountPillOn]}
+                >
+                  <Text style={styles.headcountText}>{count}</Text>
+                </Pressable>
+              ))}
+              <Pressable
+                accessibilityRole="button"
+                accessibilityState={{ selected: tableHeadcount >= 8 }}
+                onPress={() => { void saveTableSettings(Math.max(8, tableHeadcount, members.length || 8), serviceSplitMode); }}
+                style={[styles.headcountPill, tableHeadcount >= 8 && styles.headcountPillOn]}
+              >
+                <Text style={styles.headcountText}>8+</Text>
+              </Pressable>
+            </View>
+            <Text style={styles.sheetLabel}>Service charge split</Text>
+            <View style={styles.modeRow}>
+              {(['proportional', 'equal'] as const).map((mode) => {
+                const enabled = servicePence > 0;
+                const selected = serviceSplitMode === mode;
+                return (
+                  <Pressable
+                    key={mode}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected, disabled: !enabled }}
+                    disabled={!enabled}
+                    onPress={() => { void saveTableSettings(tableHeadcount, mode); }}
+                    style={[styles.modePill, selected && enabled && styles.modePillOn, !enabled && styles.modePillOff]}
+                  >
+                    <Text style={[styles.modeText, selected && enabled && styles.modeTextOn]}>{mode === 'equal' ? 'Equal' : 'Proportional'}</Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+            <Text style={styles.sheetLabel}>Share link</Text>
+            <View style={styles.modeRow}>
+              <Pressable accessibilityRole="button" disabled={sharing} onPress={() => { void copyShareLink(); }} style={styles.modePill}>
+                <Text style={styles.modeText}>{sharing ? 'Copying' : 'Copy link'}</Text>
+              </Pressable>
+              <Pressable accessibilityRole="button" disabled={!shareEnabled || revoking} onPress={askRevokeShare} style={styles.modePill}>
+                <Text style={styles.modeText}>{revoking ? 'Revoking' : 'Revoke link'}</Text>
+              </Pressable>
+            </View>
+            <Text style={styles.sheetLabel}>Bill status</Text>
+            <Pressable
+              accessibilityRole="button"
+              disabled={togglingSettled}
+              onPress={headerSettled ? askReopen : askMarkSettled}
+              style={styles.modePill}
+            >
+              <Text style={styles.modeText}>{togglingSettled ? 'Updating' : headerSettled ? 'Reopen bill' : 'Mark bill settled'}</Text>
+            </Pressable>
+          </View>
+        </View>
+      </Modal>
       <Modal
         visible={viewerOpen}
         animationType="fade"
@@ -1424,33 +1261,6 @@ function toAssignee(member: GroupMemberProfile): Assignee {
 
 function lineMinor(item: Item) {
   return toMinorUnits(item.price) * item.quantity;
-}
-
-function receiptExtrasMinor(items: Item[], receipt: Receipt) {
-  return extrasMinor(items.reduce((sum, item) => sum + lineMinor(item), 0), toMinorUnits(receipt.total_amount));
-}
-
-function memberShares(
-  items: Item[],
-  claims: Record<string, string[]>,
-  memberIds: string[],
-  receipt: Receipt,
-  basis: 'items' | 'receipt',
-) {
-  const lines = items.reduce((sum, item) => sum + lineMinor(item), 0);
-  return allocateByItems(
-    items.map((item) => ({
-      id: item.id,
-      priceMinor: lineMinor(item),
-      assignedUserIds: claims[item.id] ?? [],
-    })),
-    splitExtrasMinor(lines, toMinorUnits(receipt.total_amount), basis),
-    memberIds,
-  );
-}
-
-function unassignedMinor(items: Item[], claims: Record<string, string[]>) {
-  return items.reduce((sum, item) => ((claims[item.id] ?? []).length === 0 ? sum + lineMinor(item) : sum), 0);
 }
 
 const styles = StyleSheet.create({
@@ -1769,13 +1579,14 @@ const styles = StyleSheet.create({
   reviewCard: { marginHorizontal: 16, marginBottom: 12, gap: 8 },
   headcountRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   headcountPill: {
-    minWidth: 36,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
+    minWidth: 44,
+    paddingHorizontal: 12,
+    paddingVertical: 12,
     borderRadius: 999,
     borderWidth: 1,
     borderColor: theme.colors.border,
     alignItems: 'center',
+    justifyContent: 'center',
   },
   headcountPillOn: { borderColor: theme.colors.accent, backgroundColor: theme.colors.accentSubtle },
   headcountText: { color: theme.colors.textPrimary, fontSize: 13, fontWeight: '700' },
@@ -1800,4 +1611,120 @@ const styles = StyleSheet.create({
   ctaSavedText: { color: theme.colors.positive, fontSize: 16, fontWeight: '600' },
   continueLink: { alignItems: 'center', paddingTop: 10, paddingBottom: 2 },
   continueLinkText: { color: theme.colors.textSecondary, fontSize: 13, fontWeight: '500' },
+  settingsButton: { width: 36, height: 36, alignItems: 'center', justifyContent: 'center' },
+  heroCard: {
+    marginHorizontal: 16,
+    marginBottom: 16,
+    padding: 16,
+    borderRadius: 18,
+    backgroundColor: theme.colors.surface,
+    gap: 12,
+  },
+  heroMeta: { color: theme.colors.textSecondary, fontSize: 13, fontWeight: '600', fontVariant: ['tabular-nums'] },
+  tableChip: {
+    alignSelf: 'flex-start',
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 999,
+    backgroundColor: theme.colors.surfaceElevated,
+    color: theme.colors.textSecondary,
+    overflow: 'hidden',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  heroFigureRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12 },
+  heroFigure: { flex: 1, color: theme.colors.textPrimary, fontSize: 34, lineHeight: 40, fontWeight: '700', letterSpacing: -1, fontVariant: ['tabular-nums'] },
+  statusPill: { maxWidth: 150, paddingHorizontal: 10, paddingVertical: 8, borderRadius: 999 },
+  statusPillNeutral: { backgroundColor: theme.colors.accentSubtle },
+  statusPillWarning: { backgroundColor: theme.colors.warningSubtle },
+  statusPillSettled: { backgroundColor: theme.colors.positiveSubtle },
+  statusPillText: { fontSize: 12, fontWeight: '700', textAlign: 'center' },
+  statusPillTextNeutral: { color: theme.colors.accent },
+  statusPillTextWarning: { color: theme.colors.warning },
+  statusPillTextSettled: { color: theme.colors.positive },
+  progressTrackWide: { height: 5, borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.08)', overflow: 'hidden' },
+  progressFillWide: { height: 5, borderRadius: 999, backgroundColor: theme.colors.accent },
+  progressMetaRow: { flexDirection: 'row', justifyContent: 'space-between', gap: 12 },
+  progressMeta: { flex: 1, color: theme.colors.textSecondary, fontSize: 12, fontVariant: ['tabular-nums'] },
+  heroShare: {
+    minHeight: 44,
+    borderRadius: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.08)',
+  },
+  heroShareText: { color: theme.colors.textPrimary, fontSize: 15, fontWeight: '700' },
+  reviewBanner: {
+    marginHorizontal: 16,
+    marginBottom: 12,
+    padding: 12,
+    borderRadius: 12,
+    backgroundColor: theme.colors.warningSubtle,
+  },
+  reviewBannerText: { color: theme.colors.warning, fontSize: 13, fontWeight: '600' },
+  quietLink: { marginHorizontal: 16, marginBottom: 8, minHeight: 32, justifyContent: 'center' },
+  quietLinkText: { color: theme.colors.textSecondary, fontSize: 13, fontWeight: '600' },
+  sectionHeading: {
+    marginHorizontal: 16,
+    marginTop: 8,
+    marginBottom: 8,
+    color: theme.colors.textMuted,
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 0.8,
+    textTransform: 'uppercase',
+  },
+  ledgerCard: {
+    marginHorizontal: 16,
+    marginBottom: 16,
+    borderRadius: 16,
+    backgroundColor: theme.colors.surface,
+    overflow: 'hidden',
+  },
+  settlementRow: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 16, paddingVertical: 12 },
+  settlementIdentity: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 10, minWidth: 0 },
+  settlementCopy: { flex: 1, minWidth: 0 },
+  settlementName: { color: theme.colors.textPrimary, fontSize: 15, fontWeight: '600' },
+  settlementAmount: { color: theme.colors.textSecondary, fontSize: 13, fontVariant: ['tabular-nums'] },
+  settlementPill: { paddingHorizontal: 10, paddingVertical: 6, borderRadius: 999 },
+  settlementPillPaid: { backgroundColor: theme.colors.positiveSubtle },
+  settlementPillOwes: { backgroundColor: theme.colors.surfaceElevated },
+  settlementPillText: { color: theme.colors.textPrimary, fontSize: 12, fontWeight: '700', fontVariant: ['tabular-nums'] },
+  nudgeText: { paddingHorizontal: 4, minHeight: 32, justifyContent: 'center' },
+  nudgeTextLabel: { color: theme.colors.textSecondary, fontSize: 12, fontWeight: '700' },
+  breakdownRow: { flexDirection: 'row', justifyContent: 'space-between', gap: 12, paddingHorizontal: 16, paddingVertical: 10 },
+  breakdownLabel: { color: theme.colors.textSecondary, fontSize: 14 },
+  breakdownLabelStrong: { color: theme.colors.textPrimary, fontWeight: '700' },
+  breakdownAmount: { color: theme.colors.textSecondary, fontSize: 14, fontVariant: ['tabular-nums'] },
+  breakdownAmountStrong: { color: theme.colors.textPrimary, fontSize: 16, fontWeight: '700' },
+  breakdownCaption: { color: theme.colors.textMuted, fontSize: 12, paddingHorizontal: 16, paddingBottom: 14 },
+  adjustmentPreview: { color: theme.colors.textSecondary, fontSize: 13, fontVariant: ['tabular-nums'], textAlign: 'center' },
+  sheetScrim: { flex: 1, justifyContent: 'flex-end', backgroundColor: theme.colors.scrim },
+  sheet: {
+    backgroundColor: theme.colors.surface,
+    borderTopLeftRadius: 22,
+    borderTopRightRadius: 22,
+    paddingHorizontal: 16,
+    paddingTop: 16,
+    gap: 12,
+  },
+  sheetTitle: { color: theme.colors.textPrimary, fontSize: 18, fontWeight: '700' },
+  sheetLabel: { color: theme.colors.textMuted, fontSize: 11, fontWeight: '700', letterSpacing: 0.8, textTransform: 'uppercase' },
+  modeRow: { flexDirection: 'row', gap: 8 },
+  modePill: {
+    flex: 1,
+    minHeight: 44,
+    paddingHorizontal: 12,
+    paddingVertical: 12,
+    borderRadius: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.08)',
+  },
+  modePillOn: { borderColor: theme.colors.accent, backgroundColor: theme.colors.accentSubtle },
+  modePillOff: { opacity: 0.4 },
+  modeText: { color: theme.colors.textPrimary, fontSize: 14, fontWeight: '600' },
+  modeTextOn: { color: theme.colors.accent },
 });

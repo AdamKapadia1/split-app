@@ -268,6 +268,21 @@ export function setTelemetrySinkForTests(sink: TelemetrySink | null) {
   sinkOverride = sink;
 }
 
+const EXTRA_TAG_KEYS = new Set(['domain', 'rpc_code', 'pg_code', 'bill_item_id', 'requested_ticks', 'remaining_ticks']);
+const EXTRA_TAG_VALUE = /^[A-Za-z0-9_.:-]{1,64}$/;
+
+function allowlistedTags(tags: TelemetryHints['tags']): Record<string, string> {
+  const clean: Record<string, string> = {};
+  if (!tags) return clean;
+  for (const [key, value] of Object.entries(tags)) {
+    if (!EXTRA_TAG_KEYS.has(key) || value == null) continue;
+    const text = scrubTelemetryString(String(value)).trim();
+    if (!EXTRA_TAG_VALUE.test(text)) continue;
+    clean[key] = text;
+  }
+  return clean;
+}
+
 function allowlistedData(classified: ClassifiedTelemetry): Record<string, string | number> {
   const data: Record<string, string | number> = {
     scope: scrubTelemetryString(classified.scope),
@@ -322,7 +337,7 @@ export function reportClassifiedError(error: unknown, hints: TelemetryHints = {}
     const sink = resolveSink();
     if (!sink) return;
 
-    const data = allowlistedData(classified);
+    const data = { ...allowlistedData(classified), ...allowlistedTags(hints.tags) };
     if (classified.action === 'breadcrumb') {
       sink.addBreadcrumb({ category: 'network', level: 'info', data });
       return;
@@ -336,11 +351,13 @@ export function reportClassifiedError(error: unknown, hints: TelemetryHints = {}
 
     const synthetic = new Error(scrubTelemetryString(classified.syntheticMessage));
     synthetic.name = scrubTelemetryString(classified.error_name);
+    const tags = allowlistedTags(hints.tags);
     sink.withScope((scope) => {
       scope.setTag('scope', data.scope as string);
       scope.setTag('operation', data.operation as string);
       scope.setTag('error_code', data.error_code as string);
       if (typeof data.http_status === 'number') scope.setTag('http_status', String(data.http_status));
+      for (const [key, value] of Object.entries(tags)) scope.setTag(key, value);
       scope.setFingerprint([...classified.fingerprint]);
       sink.captureException(synthetic);
     });
