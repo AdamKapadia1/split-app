@@ -1,6 +1,7 @@
 import { FunctionsFetchError, FunctionsHttpError, FunctionsRelayError } from '@supabase/supabase-js';
 
 import { supabase } from '@/lib/supabase';
+import { logger } from '@/utils/logger';
 import {
   detectTaxRegime,
   readScanDate,
@@ -12,7 +13,10 @@ import { reconcileReceipt, validateRawReceiptExtraction, type ReconciliationStat
 import { reconcileScannedReceipt } from '@/utils/receiptReconciliation';
 
 const MAX_IMAGE_BASE64_CHARS = 6_800_000;
-const SCAN_TIMEOUT_MS = 35_000;
+/** One `scan-receipt-v2` call. Two of these finish inside `SCAN_PIPELINE_TIMEOUT_MS`. */
+const SCAN_ATTEMPT_TIMEOUT_MS = 28_000;
+/** runPipeline budget for the first read plus one reconciliation retry. */
+export const SCAN_PIPELINE_TIMEOUT_MS = 60_000;
 const SCAN_FUNCTION = 'scan-receipt-v2';
 
 export type ScannedReceiptItem = {
@@ -74,21 +78,31 @@ type ScanPayload = {
 };
 
 export const VisionService = {
-  async analyzeReceipt(base64: string): Promise<ScannedReceipt> {
+  async analyzeReceipt(base64: string, options?: { signal?: AbortSignal }): Promise<ScannedReceipt> {
     if (!supabase) {
       throw new ReceiptScanError('CONFIG_ERROR', 'Receipt scanning is temporarily unavailable.');
     }
 
     const image = prepareImage(base64);
-    const first = await invokeScan(image, null);
+    const signal = options?.signal;
+    const first = await invokeScan(image, null, signal);
     let receipt = normalizeReceipt(first?.receipt, extractionOf(first));
     if (!receipt) {
       throw new ReceiptScanError('UPSTREAM_ERROR', 'Could not read the line items. Please try again.');
     }
     if (receipt.variancePence !== 0) {
-      const second = await invokeScan(image, receipt.variancePence);
-      const retried = normalizeReceipt(second?.receipt, extractionOf(second));
-      if (retried) receipt = retried;
+      try {
+        const second = await invokeScan(image, receipt.variancePence, signal);
+        const retried = normalizeReceipt(second?.receipt, extractionOf(second));
+        if (retried) receipt = retried;
+        else receipt = markNeedsHostReview(receipt);
+      } catch (error) {
+        logger.warn('scan', {
+          stage: 'reconcile_retry',
+          code: error instanceof ReceiptScanError ? error.code : 'RETRY_FAILED',
+        });
+        receipt = markNeedsHostReview(receipt);
+      }
     }
     return receipt;
   },
@@ -97,9 +111,13 @@ export const VisionService = {
 async function invokeScan(
   image: { imageBase64: string; mediaType: 'image/jpeg' | 'image/png' | 'image/webp' },
   retryDeltaPence: number | null,
+  signal?: AbortSignal,
 ): Promise<ScanPayload | null> {
   if (!supabase) {
     throw new ReceiptScanError('CONFIG_ERROR', 'Receipt scanning is temporarily unavailable.');
+  }
+  if (signal?.aborted) {
+    throw new ReceiptScanError('TIMEOUT', 'Receipt scan timed out. Please try again.');
   }
   const body: { imageBase64: string; mediaType: string; retryDeltaPence?: number } = {
     imageBase64: image.imageBase64,
@@ -108,10 +126,16 @@ async function invokeScan(
   if (retryDeltaPence != null) body.retryDeltaPence = retryDeltaPence;
   const { data, error, response } = await supabase.functions.invoke<ScanPayload>(SCAN_FUNCTION, {
     body,
-    timeout: SCAN_TIMEOUT_MS,
+    signal,
+    timeout: SCAN_ATTEMPT_TIMEOUT_MS,
   });
   if (error) throw await scanError(error, response);
   return data;
+}
+
+function markNeedsHostReview(receipt: ScannedReceipt): ScannedReceipt {
+  if (receipt.reconciliationStatus === 'NEEDS_HOST_REVIEW') return receipt;
+  return { ...receipt, reconciliationStatus: 'NEEDS_HOST_REVIEW' };
 }
 
 export function formatScanLimitMessage(retryAfterSeconds: number): string {

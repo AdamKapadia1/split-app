@@ -139,6 +139,35 @@ it('captures the same reportable error once inside the burst window', () => {
   assertEqual(recorded.captures[0]?.tags.error_code, '23505');
 });
 
+it('labels an unspecified scan timeout as scan:timeout', () => {
+  const recorded = installSink();
+  logger.error('scan', { stage: 'parse', code: 'TIMEOUT' });
+  assertEqual(recorded.captures.length, 1);
+  assertEqual(recorded.captures[0]?.tags, {
+    scope: 'scan',
+    operation: 'timeout',
+    error_code: 'TIMEOUT',
+  });
+  assertEqual(recorded.captures[0]?.error.message, '[scan:timeout] Error (TIMEOUT)');
+  assertEqual(recorded.captures[0]?.fingerprint, ['velor-handled', 'scan', 'timeout', 'TIMEOUT']);
+});
+
+it('keeps a caller-supplied operation on a timeout', () => {
+  const recorded = installSink();
+  logger.error('home', {
+    operation: 'fetchHomeFeed.receipts',
+    error: { name: 'Error', code: 'TIMEOUT', message: 'Receipt scan timed out.' },
+  });
+  assertEqual(recorded.captures[0]?.tags.operation, 'fetchHomeFeed.receipts');
+  assertEqual(recorded.captures[0]?.error.message, '[home:fetchHomeFeed.receipts] Error (TIMEOUT)');
+});
+
+it('leaves a non-timeout scan failure unspecified when no operation is set', () => {
+  const recorded = installSink();
+  logger.error('scan', { stage: 'parse', code: 'UPSTREAM_ERROR' });
+  assertEqual(recorded.captures[0]?.error.message, '[scan:unspecified] Error (UPSTREAM_ERROR)');
+});
+
 it('swallows a synchronous Sentry failure', () => {
   installSink({ throwOnCapture: true });
   let escaped = false;

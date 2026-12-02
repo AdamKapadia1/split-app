@@ -330,9 +330,29 @@ function resolveSink(): TelemetrySink | null {
   }
 }
 
+const TIMEOUT_TEXT = /timeout|timed out/i;
+const TIMEOUT_CODES = new Set(['TIMEOUT', 'UPSTREAM_TIMEOUT', 'ETIMEDOUT']);
+
+function isTimeoutError(error: unknown): boolean {
+  if (typeof error === 'string') return TIMEOUT_TEXT.test(error);
+  if (!error || typeof error !== 'object') return false;
+  const record = error as { code?: unknown; name?: unknown; message?: unknown };
+  const code = typeof record.code === 'string' ? record.code.trim().toUpperCase() : '';
+  if (TIMEOUT_CODES.has(code)) return true;
+  if (typeof record.name === 'string' && record.name.trim() === 'TimeoutError') return true;
+  return typeof record.message === 'string' && TIMEOUT_TEXT.test(record.message);
+}
+
+function hintsForTimeout(error: unknown, hints: TelemetryHints): TelemetryHints {
+  const operation = typeof hints.operation === 'string' ? hints.operation.trim().toLowerCase() : '';
+  if (operation && operation !== 'unspecified') return hints;
+  if (!isTimeoutError(error)) return hints;
+  return { ...hints, operation: 'timeout' };
+}
+
 export function reportClassifiedError(error: unknown, hints: TelemetryHints = {}) {
   try {
-    const classified = classifyTelemetry(error, hints);
+    const classified = classifyTelemetry(error, hintsForTimeout(error, hints));
     if (classified.action === 'ignore') return;
     const sink = resolveSink();
     if (!sink) return;

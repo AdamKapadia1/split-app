@@ -18,7 +18,7 @@ import { ensureAiScanConsent } from '@/lib/aiConsent';
 import { supabase } from '@/lib/supabase';
 import { uploadReceiptImage } from '@/services/ReceiptImageService';
 import { receiptService } from '@/services/ReceiptService';
-import { formatScanLimitMessage, ReceiptScanError, VisionService, type ScannedReceipt } from '@/services/VisionService';
+import { formatScanLimitMessage, ReceiptScanError, SCAN_PIPELINE_TIMEOUT_MS, VisionService, type ScannedReceipt } from '@/services/VisionService';
 import { theme } from '@/theme/theme';
 import { mapErrorToUserMessage, readSafeErrorCode } from '@/utils/errorMapper';
 import { hapticImpactLight, hapticImpactMedium, hapticSelection, hapticSuccess, hapticWarning } from '@/utils/haptics';
@@ -259,7 +259,7 @@ export default function ScanScreen() {
       setPhase('reading');
       if (!job.parsed) {
         stage = 'parse';
-        job.parsed = await VisionService.analyzeReceipt(job.base64);
+        job.parsed = await analyzeReceiptWithinBudget(job.base64);
         jobRef.current = job;
       }
       const parsed = job.parsed;
@@ -560,6 +560,17 @@ function freshJob(uri: string, base64: string, groupId: string | null): CaptureJ
     parsed: null,
     itemsSaved: false,
   };
+}
+
+/** 60s covers the first scan-receipt-v2 call and one reconciliation retry. */
+async function analyzeReceiptWithinBudget(base64: string): Promise<ScannedReceipt> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SCAN_PIPELINE_TIMEOUT_MS);
+  try {
+    return await VisionService.analyzeReceipt(base64, { signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function readReceiptBase64(uri: string): Promise<string> {
