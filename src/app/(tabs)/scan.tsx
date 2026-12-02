@@ -274,6 +274,7 @@ export default function ScanScreen() {
             display_name: item.name,
             price: item.price,
             quantity: item.quantity > 0 ? item.quantity : 1,
+            line_total_pence: item.lineTotalMinor,
             is_tax_exempt: false,
           })),
         );
@@ -289,6 +290,15 @@ export default function ScanScreen() {
         service_charge: parsed.service,
         total_amount: parsed.total,
         status: 'open',
+        claimable_subtotal_pence: parsed.claimableSubtotalPence,
+        service_charge_pence: parsed.serviceChargePence,
+        discount_pence: parsed.discountPence,
+        grand_total_pence: parsed.grandTotalPence,
+        variance_pence: parsed.variancePence,
+        reconciliation_status: parsed.reconciliationStatus,
+        scanned_on: parsed.isoDate,
+        date_confidence: parsed.dateConfidence,
+        informational_vat_pence: parsed.informationalVatPence,
       });
 
       const receiptId = job.receiptId;

@@ -26,12 +26,12 @@ export async function parseReceiptImage(image: string): Promise<ParsedReceipt> {
     restaurant_name: scanned.merchant_name,
     website: scanned.website,
     items: scanned.items.map((item) => ({
-      quantity: 1,
+      quantity: item.quantity,
       name: item.name,
-      amount: item.price,
+      amount: item.lineTotalMinor / 100,
     })),
     subtotal: scanned.subtotal,
-    serviceCharge: 0,
+    serviceCharge: scanned.service,
     total: scanned.total,
     currency: 'GBP',
   };
