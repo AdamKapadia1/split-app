@@ -15,6 +15,7 @@ import {
 import { reportClassifiedError } from '@/utils/sentry';
 import { isReceiptBalanceSettled } from '@/utils/homeBalances';
 import { toMinorUnits } from '@/utils/money';
+import type { ShareSeat } from '@/utils/splitRoster';
 import { assertReceiptImagePath } from '@/utils/receiptImage';
 import {
   buildReceiptHistoryKeysetFilter,
@@ -292,6 +293,19 @@ export class ReceiptService {
       return parseBillItemClaims(data);
     } catch (caught) {
       throw logged('listBillItemClaims', 'FETCH_FAILED', 'Could not load claims.', caught);
+    }
+  }
+
+  /** Host, group members, and share-link guests, including people with no claims yet. */
+  async listShareParticipants(receiptId: string): Promise<ShareSeat[]> {
+    try {
+      const id = requireId(receiptId, 'receiptId');
+      const client = requireClient();
+      const { data, error } = await client.rpc('list_receipt_share_participants', { p_receipt_id: id });
+      if (error) throw new ReceiptServiceError('FETCH_FAILED', error.message, error);
+      return parseShareSeats(data);
+    } catch (caught) {
+      throw logged('listShareParticipants', 'FETCH_FAILED', 'Could not load people on this bill.', caught);
     }
   }
 
@@ -931,6 +945,31 @@ function readMinor(row: Record<string, unknown>, field: string, code: ReceiptSer
   const numeric = typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : Number.NaN;
   if (!Number.isInteger(numeric)) throw new ReceiptServiceError(code, `Response field ${field} was not an integer.`);
   return numeric;
+}
+
+function parseShareSeats(value: unknown): ShareSeat[] {
+  if (!Array.isArray(value)) return [];
+  const seats: ShareSeat[] = [];
+  for (const entry of value) {
+    if (!entry || typeof entry !== 'object') continue;
+    const row = entry as Record<string, unknown>;
+    const id = typeof row.id === 'string' ? row.id.trim() : '';
+    const displayName = typeof row.display_name === 'string' ? row.display_name.trim() : '';
+    if (!id || !displayName) continue;
+    const userId = typeof row.user_id === 'string' && row.user_id.trim() ? row.user_id.trim() : null;
+    const guestSessionId = typeof row.guest_session_id === 'string' && row.guest_session_id.trim()
+      ? row.guest_session_id.trim()
+      : null;
+    seats.push({
+      id,
+      userId,
+      guestSessionId,
+      displayName,
+      isGuest: row.is_guest === true,
+      isHost: row.is_host === true,
+    });
+  }
+  return seats;
 }
 
 function parseBillItemClaims(value: unknown): BillItemClaim[] {

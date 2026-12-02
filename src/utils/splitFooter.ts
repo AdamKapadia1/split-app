@@ -35,6 +35,8 @@ export function splitParticipantTotals(input: {
   serviceClaimKey: string | null;
   servicePartySize?: number | null;
   serviceSeats?: readonly TableSeat[];
+  /** Share-participant ids, parallel to `participantKeys`, so an even split matches the web page. */
+  equalIdentityKeys?: readonly string[];
 }): SplitLedger {
   const assignedByKey: Record<string, number> = {};
   for (const claim of input.claims) {
@@ -55,22 +57,32 @@ export function splitParticipantTotals(input: {
       })),
     })
     : null;
+  const evenSplit = input.serviceMode === 'equal';
+  const equalIdentities = evenSplit && input.equalIdentityKeys?.length === input.participantKeys.length
+    ? input.equalIdentityKeys
+    : input.participantKeys;
+  const equalWeights: Record<string, number> = {};
+  if (evenSplit) {
+    for (const id of equalIdentities) equalWeights[id] = 1;
+  }
+  const equalShares = evenSplit && serviceMinor > 0 ? allocateLargestRemainder(serviceMinor, equalWeights) : null;
   const serviceWeights: Record<string, number> = {};
   for (const key of input.participantKeys) {
-    serviceWeights[key] = input.serviceMode === 'equal' ? 1 : (assignedByKey[key] ?? 0);
+    serviceWeights[key] = assignedByKey[key] ?? 0;
   }
-  const proportional = serviceMinor > 0 && input.serviceMode !== 'claim' && input.serviceMode !== 'table'
+  const proportional = serviceMinor > 0 && !evenSplit && input.serviceMode !== 'claim' && input.serviceMode !== 'table'
     ? allocateLargestRemainder(serviceMinor, serviceWeights)
     : {};
 
   const totals: Record<string, SplitParticipantTotal> = {};
   let serviceAssignedMinor = 0;
-  for (const key of input.participantKeys) {
+  input.participantKeys.forEach((key, index) => {
     const itemsMinor = assignedByKey[key] ?? 0;
     let personService = 0;
     if (serviceMinor > 0) {
       if (input.serviceMode === 'claim') personService = key === input.serviceClaimKey ? serviceMinor : 0;
       else if (tableSplit) personService = tableSplit.shares[key] ?? 0;
+      else if (equalShares) personService = equalShares[equalIdentities[index] ?? key] ?? 0;
       else personService = proportional[key] ?? 0;
     }
     serviceAssignedMinor += personService;
@@ -80,7 +92,7 @@ export function splitParticipantTotals(input: {
       serviceMinor: personService,
       totalMinor: itemsMinor + personService,
     };
-  }
+  });
 
   const itemUnassignedMinor = Math.max(0, Math.round(input.itemTotalMinor) - itemsAssignedMinor);
   const serviceUnassignedMinor = tableSplit

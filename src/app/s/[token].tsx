@@ -474,8 +474,8 @@ export default function SharedSplitScreen() {
   const serviceSeats = bill ? bill.participants.map((entry) => ({
     id: entry.id,
     isHost: entry.isHost,
-    name: entry.displayName,
-    tieBreak: entry.guestSessionId ?? entry.userId ?? entry.id,
+    name: entry.displayName.trim(),
+    tieBreak: entry.id,
   })) : [];
   const guestLedger = bill ? guestBillLedger({
     printedTotalMinor: bill.bill.totalPence,
