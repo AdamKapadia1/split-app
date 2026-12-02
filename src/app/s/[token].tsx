@@ -40,7 +40,16 @@ import {
 import { formatPence } from '@/utils/money';
 import { computeSplitLedger } from '@/utils/settlements';
 import { beginLocalMutation, captureEpoch, createSyncGate, finishLocalMutation, mayApplyRemoteSnapshot } from '@/utils/splitSync';
-import { reconcileSharedBill, splitEquallyDeterministic } from '@/utils/sharedSplitMath';
+import { reconcileSharedBill } from '@/utils/sharedSplitMath';
+import { allocateUnitMinor } from '@/utils/receiptLedger';
+import {
+  fractionTwelfths,
+  guestBillLedger,
+  guestItemAllocation,
+  guestVatCaption,
+  TWELFTHS_PER_UNIT,
+  unitsLeftLabel,
+} from '@/utils/guestShareLedger';
 import {
   confirmationFailure,
   reconcilePendingPayment,
@@ -254,6 +263,62 @@ export default function SharedSplitScreen() {
     }
   }
 
+  async function setTwelfths(itemId: string, twelfths: number) {
+    if (!bill || !participantId || busy.current) return;
+    if (person?.isHost) {
+      setNotice('The host confirms their own items.');
+      return;
+    }
+    const release = tryAcquireLocks([busy]);
+    if (!release) return;
+    const previous = bill;
+    beginLocalMutation(syncGate.current);
+    setBusyItemId(itemId);
+    setNotice(null);
+    try {
+      const next = await billShareService.mutateSharedBill(token, 'toggle_item_claim', {
+        item_id: itemId,
+        participant_id: participantId,
+        claimed_twelfths: twelfths,
+      });
+      if (!next) {
+        setBill(previous);
+        setPhase('invalid');
+        return;
+      }
+      setBill(next);
+    } catch (error) {
+      setBill(previous);
+      setNotice(error instanceof BillShareServiceError ? error.message : 'Could not update that item.');
+    } finally {
+      release();
+      finishLocalMutation(syncGate.current);
+      setBusyItemId(null);
+    }
+  }
+
+  async function claimService() {
+    if (!bill || !participantId || busy.current) return;
+    if (bill.bill.serviceAssignment !== 'claim') return;
+    const release = tryAcquireLocks([busy]);
+    if (!release) return;
+    const previous = bill;
+    beginLocalMutation(syncGate.current);
+    setNotice(null);
+    try {
+      const next = await billShareService.mutateSharedBill(token, 'set_service_claim', {
+        participant_id: participantId,
+      });
+      if (next) setBill(next);
+    } catch (error) {
+      setBill(previous);
+      setNotice(error instanceof BillShareServiceError ? error.message : 'Could not claim the service charge.');
+    } finally {
+      release();
+      finishLocalMutation(syncGate.current);
+    }
+  }
+
   async function confirmHostItems() {
     if (!bill || !bill.bill.viewerIsHost || confirming) return;
     const ids = hostDraft ?? hostItemIds(bill);
@@ -348,7 +413,7 @@ export default function SharedSplitScreen() {
       provider,
       shareToken: token,
       guestId: person.id,
-      amountPence: person.amountOwedPence,
+      amountPence: myShare,
     });
   }
 
@@ -424,7 +489,7 @@ export default function SharedSplitScreen() {
   const hostConfirmed = Boolean(bill?.bill.hostConfirmedAt);
   const splitLedger = bill ? computeSplitLedger({
     receiptTotalPence: bill.bill.totalPence,
-    items: bill.items.map((item) => ({ id: item.id, pricePence: item.totalPricePence })),
+    items: bill.items.map((item) => ({ id: item.id, pricePence: item.lineTotalPence })),
     claims: bill.items.flatMap((item) => item.claimedBy.map((entry) => ({ itemId: item.id, participantId: entry.id }))),
     participants: bill.participants.map((entry) => ({
       id: entry.id,
@@ -433,6 +498,28 @@ export default function SharedSplitScreen() {
     })),
     hostConfirmed,
     hostPreviewItemIds: bill.bill.viewerIsHost && person?.isHost ? selectedHostItems : undefined,
+  }) : null;
+  const guestLedger = bill ? guestBillLedger({
+    printedTotalMinor: bill.bill.totalPence,
+    serviceMinor: bill.bill.serviceChargePence,
+    serviceMode: bill.bill.serviceAssignment,
+    serviceClaimedBy: bill.bill.serviceClaimedBy,
+    participantIds: bill.participants.map((entry) => entry.id),
+    items: bill.items.map((item) => ({
+      lineTotalMinor: item.lineTotalPence,
+      quantity: item.quantity,
+      claims: item.claimedBy.map((entry) => ({ participantId: entry.id, twelfths: entry.claimedTwelfths })),
+    })),
+  }) : null;
+  const myItems = participantId && guestLedger ? guestLedger.itemShares[participantId] ?? 0 : 0;
+  const myService = participantId && guestLedger ? guestLedger.serviceShares[participantId] ?? 0 : 0;
+  const myShare = myItems + myService;
+  const vatCaption = bill ? guestVatCaption({
+    informationalVatPence: bill.bill.informationalVatPence,
+    vatPence: bill.bill.vatPence,
+    itemsPence: bill.items.reduce((sum, item) => sum + item.lineTotalPence, 0),
+    servicePence: bill.bill.serviceChargePence,
+    totalPence: bill.bill.totalPence,
   }) : null;
   useWebSplitRealtime({
     shareToken: usableToken ? token : null,
@@ -457,8 +544,8 @@ export default function SharedSplitScreen() {
         bankAccountName: bill.owner.payoutDetails?.bankAccountName ?? null,
         bankSortCode: bill.owner.payoutDetails?.bankSortCode ?? null,
         bankAccountNumber: bill.owner.payoutDetails?.bankAccountNumber ?? null,
-        amountPence: person.amountOwedPence,
-        amountLabel: formatPence(person.amountOwedPence),
+        amountPence: myShare,
+        amountLabel: formatPence(myShare),
         referenceSource: token,
       })
     : null;
@@ -529,9 +616,25 @@ export default function SharedSplitScreen() {
               {splitLedger?.isAllSettled ? <Text style={styles.allSettled}>All Settled</Text> : null}
               <Text style={styles.merchant}>{bill.bill.merchantName}</Text>
               <Text style={styles.date}>{formatUkDate(bill.bill.createdAt || bill.bill.billDate)}</Text>
-              {bill.bill.vatPence > 0 ? <Text style={styles.meta}>Includes {formatPence(bill.bill.vatPence)} VAT</Text> : null}
-              {bill.bill.serviceChargePence > 0 ? (
-                <Text style={styles.meta}>Discretionary service {formatPence(bill.bill.serviceChargePence)}</Text>
+              {vatCaption ? <Text style={styles.meta}>{vatCaption}</Text> : null}
+              {guestLedger ? (
+                <View style={styles.balanceRow}>
+                  <View style={styles.balanceCol}>
+                    <Text style={styles.kicker}>Bill total</Text>
+                    <Text style={styles.figure}>{formatPence(bill.bill.totalPence)}</Text>
+                  </View>
+                  <View style={styles.balanceCol}>
+                    <Text style={styles.kicker}>Unassigned</Text>
+                    <Text style={[styles.figure, guestLedger.unassignedMinor === 0 && styles.figureClear]}>{formatPence(guestLedger.unassignedMinor)}</Text>
+                  </View>
+                  <View style={styles.balanceCol}>
+                    <Text style={styles.kicker}>Your share</Text>
+                    <Text style={styles.figure}>{formatPence(myShare)}</Text>
+                  </View>
+                </View>
+              ) : null}
+              {participantId ? (
+                <Text style={styles.meta}>{`Items ${formatPence(myItems)} + Service ${formatPence(myService)} = Total ${formatPence(myShare)}`}</Text>
               ) : null}
             </View>
             {splitLedger ? (
@@ -585,27 +688,78 @@ export default function SharedSplitScreen() {
 
             <View style={styles.list}>
               {bill.items.map((item) => {
-                const mine = item.claimedBy.some((entry) => entry.id === participantId);
-                const pieces = splitEquallyDeterministic(item.totalPricePence, item.claimedBy.map((entry) => entry.id));
-                const minePiece = participantId ? pieces[participantId] : undefined;
+                const mine = item.claimedBy.find((entry) => entry.id === participantId);
+                const allocation = guestItemAllocation({
+                  lineTotalMinor: item.lineTotalPence,
+                  quantity: item.quantity,
+                  claims: item.claimedBy.map((entry) => ({ participantId: entry.id, twelfths: entry.claimedTwelfths })),
+                });
+                const mineTwelfths = mine ? (mine.claimedTwelfths ?? item.quantity * TWELFTHS_PER_UNIT) : 0;
+                const mineUnits = Math.floor(mineTwelfths / TWELFTHS_PER_UNIT);
+                const units = allocateUnitMinor(item.lineTotalPence, item.quantity);
+                const each = units[0] ?? 0;
+                const hostSelecting = Boolean(person?.isHost && bill.bill.viewerIsHost);
                 return (
-                  <Pressable
+                  <View
                     key={item.id}
-                    accessibilityRole="button"
-                    accessibilityState={{ selected: mine, busy: busyItemId === item.id, disabled: mutating }}
-                    disabled={mutating}
-                    onPress={() => { void toggleItem(item.id); }}
-                    style={[styles.item, mine && styles.itemMine, mutating && busyItemId !== item.id && styles.itemLocked]}
+                    style={[styles.item, mine && styles.itemMine]}
                   >
-                    <View style={styles.itemTop}>
-                      <View style={styles.itemNameRow}>
-                        {item.quantity > 1 ? (
-                          <View style={styles.qty}><Text style={styles.qtyText}>×{item.quantity}</Text></View>
-                        ) : null}
-                        <Text style={styles.itemName}>{item.name}</Text>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: Boolean(mine), busy: busyItemId === item.id, disabled: mutating || !hostSelecting }}
+                      disabled={mutating || !hostSelecting}
+                      onPress={() => { if (hostSelecting) void toggleItem(item.id); }}
+                    >
+                      <View style={styles.itemTop}>
+                        <View style={styles.itemNameRow}>
+                          <View style={styles.qty}><Text style={styles.qtyText}>{`${item.quantity}×`}</Text></View>
+                          <View style={styles.itemCopy}>
+                            <Text style={styles.itemName}>{item.name}</Text>
+                            {item.quantity > 1 ? <Text style={styles.each}>{`${formatPence(each)} each`}</Text> : null}
+                          </View>
+                        </View>
+                        <Text style={styles.itemPrice}>{formatPence(item.lineTotalPence)}</Text>
                       </View>
-                      <Text style={styles.itemPrice}>{formatPence(item.totalPricePence)}</Text>
-                    </View>
+                    </Pressable>
+                    <Text style={styles.splitNote}>{unitsLeftLabel(allocation.remainingTwelfths)}</Text>
+                    {hostSelecting ? null : (
+                      <View style={styles.controls}>
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel="Release one"
+                          disabled={mutating || mineTwelfths < TWELFTHS_PER_UNIT}
+                          onPress={() => { void setTwelfths(item.id, Math.max(0, mineTwelfths - TWELFTHS_PER_UNIT)); }}
+                          style={styles.step}
+                        >
+                          <Text style={styles.stepText}>−</Text>
+                        </Pressable>
+                        <Text style={styles.stepCount}>{mineUnits}</Text>
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel="Claim one"
+                          disabled={mutating || allocation.remainingTwelfths < TWELFTHS_PER_UNIT}
+                          onPress={() => { void setTwelfths(item.id, mineTwelfths + TWELFTHS_PER_UNIT); }}
+                          style={styles.step}
+                        >
+                          <Text style={styles.stepText}>+</Text>
+                        </Pressable>
+                        {([2, 3, 4] as const).map((parts) => {
+                          const slice = fractionTwelfths(parts);
+                          return (
+                            <Pressable
+                              key={parts}
+                              accessibilityRole="button"
+                              accessibilityLabel={`Split 1 of ${parts}`}
+                              disabled={mutating || allocation.remainingTwelfths < slice}
+                              onPress={() => { void setTwelfths(item.id, mineTwelfths + slice); }}
+                              style={styles.fraction}
+                            >
+                              <Text style={styles.fractionText}>{`1/${parts}`}</Text>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                    )}
                     {item.claimedBy.length > 0 ? (
                       <View style={styles.avatars}>
                         {item.claimedBy.map((entry) => (
@@ -613,37 +767,45 @@ export default function SharedSplitScreen() {
                             <Text style={styles.avatarText}>{initials(entry.displayName)}</Text>
                           </View>
                         ))}
-                        {item.claimedBy.length > 1 ? (
-                          <Text style={styles.splitNote}>
-                            Split {item.claimedBy.length} ways{minePiece != null ? ` · ${formatPence(minePiece)} yours` : ''}
-                          </Text>
-                        ) : null}
                       </View>
                     ) : null}
-                  </Pressable>
+                  </View>
                 );
               })}
+              {bill.bill.serviceChargePence > 0 ? (
+                <View style={styles.item}>
+                  <View style={styles.itemTop}>
+                    <Text style={styles.itemName}>Service charge</Text>
+                    <Text style={styles.itemPrice}>{formatPence(bill.bill.serviceChargePence)}</Text>
+                  </View>
+                  <Text style={styles.splitNote}>{serviceModeLabel(bill.bill.serviceAssignment)}</Text>
+                  {bill.bill.serviceAssignment === 'claim' && !(person?.isHost) ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={mutating || !participantId || bill.bill.serviceClaimedBy === participantId}
+                      onPress={() => { void claimService(); }}
+                      style={styles.fraction}
+                    >
+                      <Text style={styles.fractionText}>{bill.bill.serviceClaimedBy === participantId ? 'Service claimed' : 'Claim service'}</Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+              ) : null}
             </View>
 
             <View style={styles.settle}>
               <Text style={styles.section}>Your share</Text>
               {person ? (
                 <>
-                  <Row label="Claimed items" value={formatPence(person.itemsSubtotalPence)} />
+                  <Row label="Claimed items" value={formatPence(myItems)} />
                   {bill.bill.serviceChargePence > 0 ? (
                     <Row
-                      label={serviceLabel(bill.bill.serviceChargeRate, bill.bill.serviceChargePence)}
-                      value={formatPence(shownService(person.itemsSubtotalPence, person.serviceChargePence, person.amountOwedPence))}
+                      label={serviceModeLabel(bill.bill.serviceAssignment)}
+                      value={formatPence(myService)}
                     />
                   ) : null}
-                  {shareRemainder(person.itemsSubtotalPence, person.serviceChargePence, person.amountOwedPence, bill.bill.serviceChargePence) > 0 ? (
-                    <Row
-                      label="Tip and rounding"
-                      value={formatPence(shareRemainder(person.itemsSubtotalPence, person.serviceChargePence, person.amountOwedPence, bill.bill.serviceChargePence))}
-                    />
-                  ) : null}
-                  <Row label="Your total to pay" value={formatPence(person.amountOwedPence)} strong />
-                  {bill.bill.vatPence > 0 ? <Text style={styles.meta}>UK VAT included in item prices</Text> : null}
+                  <Row label="Your total to pay" value={formatPence(myShare)} strong />
+                  {bill.bill.vatPence > 0 && !vatCaption ? <Text style={styles.meta}>UK VAT included in item prices</Text> : null}
                   {person.isHost ? (
                     hostMode === 'settled' ? (
                       <View style={styles.paidCard}>
@@ -668,7 +830,7 @@ export default function SharedSplitScreen() {
                       <PayoutBlock
                         rails={rails}
                         ownerName={hostName}
-                        amountLabel={formatPence(person.amountOwedPence)}
+                        amountLabel={formatPence(myShare)}
                         copiedKey={copiedKey}
                         onOpen={(url, provider) => {
                           notePending(provider);
@@ -689,12 +851,12 @@ export default function SharedSplitScreen() {
                       ) : (
                         <Pressable
                           accessibilityRole="button"
-                          disabled={paying || person.amountOwedPence <= 0}
+                          disabled={paying || myShare <= 0}
                           onPress={() => { void setPaid(true); }}
-                          style={[styles.payButton, person.amountOwedPence <= 0 && styles.payButtonOff]}
+                          style={[styles.payButton, myShare <= 0 && styles.payButtonOff]}
                         >
                           {paying ? <ActivityIndicator color="#09090B" /> : (
-                            <Text style={styles.payButtonText}>I&apos;ve Paid {formatPence(person.amountOwedPence)}</Text>
+                            <Text style={styles.payButtonText}>I&apos;ve Paid {formatPence(myShare)}</Text>
                           )}
                         </Pressable>
                       )}
@@ -719,6 +881,12 @@ export default function SharedSplitScreen() {
       </View>
     </View>
   );
+}
+
+function serviceModeLabel(mode: 'proportional' | 'equal' | 'claim'): string {
+  if (mode === 'equal') return 'Even split';
+  if (mode === 'claim') return 'Claimed service';
+  return 'Proportional';
 }
 
 function Row({ label, value, strong }: { label: string; value: string; strong?: boolean }) {
@@ -830,11 +998,11 @@ function optimisticClaim(bill: SharedBill, participantId: string, itemId: string
       ...item,
       claimedBy: claimed
         ? item.claimedBy.filter((entry) => entry.id !== participantId)
-        : [...item.claimedBy, { id: person.id, displayName: person.displayName, userId: person.userId, isHost: person.isHost }],
+        : [...item.claimedBy, { id: person.id, displayName: person.displayName, userId: person.userId, isHost: person.isHost, claimedTwelfths: null }],
     };
   });
   const math = reconcileSharedBill({
-    items: items.map((item) => ({ id: item.id, pricePence: item.totalPricePence })),
+    items: items.map((item) => ({ id: item.id, pricePence: item.lineTotalPence })),
     claims: items.flatMap((item) => item.claimedBy.map((entry) => ({ itemId: item.id, participantId: entry.id }))),
     participantIds: bill.participants.map((entry) => entry.id),
     totalPence: bill.bill.totalPence,
@@ -850,25 +1018,6 @@ function optimisticClaim(bill: SharedBill, participantId: string, itemId: string
       amountOwedPence: math.amountOwed[entry.id] ?? 0,
     })),
   };
-}
-
-function serviceLabel(rate: number | null, servicePence: number): string {
-  if (servicePence <= 0) return 'Service charge';
-  if (rate == null || !(rate > 0)) return 'Discretionary service';
-  const percent = rate <= 1 ? rate * 100 : rate;
-  const rounded = Math.round(percent * 10) / 10;
-  if (!(rounded > 0) || rounded > 100) return 'Discretionary service';
-  const text = Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
-  return `Discretionary service (${text}%)`;
-}
-
-function shownService(itemsPence: number, servicePence: number, owedPence: number): number {
-  return Math.min(Math.max(0, servicePence), Math.max(0, owedPence - itemsPence));
-}
-
-function shareRemainder(itemsPence: number, servicePence: number, owedPence: number, billServicePence: number): number {
-  if (billServicePence <= 0) return Math.max(0, owedPence - itemsPence);
-  return Math.max(0, owedPence - itemsPence - shownService(itemsPence, servicePence, owedPence));
 }
 
 function initials(name: string) {
@@ -1014,7 +1163,20 @@ const styles = StyleSheet.create({
   itemMine: { backgroundColor: 'rgba(129, 140, 248, 0.08)' },
   itemTop: { flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12 },
   itemNameRow: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8 },
-  itemName: { flex: 1, color: '#FAFAFA', fontSize: 16, lineHeight: 21, fontWeight: '600' },
+  itemName: { color: '#FAFAFA', fontSize: 16, lineHeight: 21, fontWeight: '600' },
+  itemCopy: { flex: 1, minWidth: 0 },
+  each: { marginTop: 2, color: '#A1A1AA', fontSize: 12, fontVariant: ['tabular-nums'] },
+  controls: { flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
+  step: { width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center', borderWidth: StyleSheet.hairlineWidth, borderColor: '#1E2230' },
+  stepText: { color: '#FAFAFA', fontSize: 18, fontWeight: '600' },
+  stepCount: { minWidth: 20, textAlign: 'center', color: '#FAFAFA', fontSize: 16, fontWeight: '700', fontVariant: ['tabular-nums'] },
+  fraction: { minHeight: 36, paddingHorizontal: 12, borderRadius: 18, alignItems: 'center', justifyContent: 'center', borderWidth: StyleSheet.hairlineWidth, borderColor: '#1E2230' },
+  fractionText: { color: '#FAFAFA', fontSize: 13, fontWeight: '700' },
+  balanceRow: { flexDirection: 'row', gap: 12, marginTop: 12 },
+  balanceCol: { flex: 1, gap: 2 },
+  kicker: { color: '#71717A', fontSize: 11, fontWeight: '700', letterSpacing: 0.6, textTransform: 'uppercase' },
+  figure: { color: '#FAFAFA', fontSize: 16, fontWeight: '700', fontVariant: ['tabular-nums'] },
+  figureClear: { color: '#34D399' },
   itemPrice: { color: '#FAFAFA', fontSize: 16, fontWeight: '700', fontVariant: ['tabular-nums'] },
   qty: { borderRadius: 999, backgroundColor: '#141722', paddingHorizontal: 7, paddingVertical: 3 },
   qtyText: { color: '#A1A1AA', fontSize: 12, fontWeight: '700' },

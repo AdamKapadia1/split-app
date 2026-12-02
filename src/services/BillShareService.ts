@@ -29,6 +29,8 @@ export type SharedClaimant = {
   displayName: string;
   userId: string | null;
   isHost: boolean;
+  /** Null means a Build 14 whole-item claim. A number is twelfths of one unit. */
+  claimedTwelfths: number | null;
 };
 
 export type SharedBillItem = {
@@ -37,6 +39,8 @@ export type SharedBillItem = {
   quantity: number;
   unitPricePence: number;
   totalPricePence: number;
+  /** Exact line in pence. Falls back to totalPricePence for a Build 14 payload. */
+  lineTotalPence: number;
   claimedBy: SharedClaimant[];
 };
 
@@ -78,6 +82,9 @@ export type SharedBill = {
     totalAmount: number;
     totalPence: number;
     isReconciled: boolean;
+    informationalVatPence: number;
+    serviceAssignment: 'proportional' | 'equal' | 'claim';
+    serviceClaimedBy: string | null;
     createdAt: string;
     hostConfirmedAt: string | null;
     viewerIsHost: boolean;
@@ -95,7 +102,7 @@ export type BillShareStatus = {
   shareEnabled: boolean;
 };
 
-export type SharedBillAction = 'toggle_item_claim' | 'set_paid_status';
+export type SharedBillAction = 'toggle_item_claim' | 'set_paid_status' | 'set_service_claim';
 
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{20,}$/;
 
