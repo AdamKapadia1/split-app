@@ -30,6 +30,19 @@ function assertTrue(value: boolean, message: string) {
 
 const here = `${process.cwd()}/src`;
 
+it('hides Share Split Link while the total still needs review', () => {
+  const reviewed = getReceiptFooterState({
+    settled: false,
+    selectedCount: 0,
+    hasUnconfirmedChanges: false,
+    shareLinkShared: false,
+    confirmAmountLabel: '£0.00',
+    needsReview: true,
+  });
+  assertTrue(!reviewed.buttons.some((button) => button.id === 'share'), 'share stays disabled');
+  assertTrue(footerHasSinglePrimary(reviewed), 'review still has one primary');
+});
+
 it('hides Confirm my items when the bill is settled and never shows two filled buttons', () => {
   const settled = getReceiptFooterState({
     settled: true,

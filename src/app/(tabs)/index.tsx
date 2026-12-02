@@ -1,5 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
-import { useFocusEffect, useRouter } from 'expo-router';
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -28,6 +28,7 @@ import { velor, type VelorTone } from '@/theme/velorVisuals';
 import { mapErrorToUserMessage, mapSettlementNudgeError } from '@/utils/errorMapper';
 import { logger } from '@/utils/logger';
 import { formatSmartDate } from '@/utils/formatSmartDate';
+import { formatPence } from '@/utils/money';
 import { hapticImpactLight, hapticSelection, hapticSuccess, hapticWarning } from '@/utils/haptics';
 import {
   computeHomeBalances,
@@ -98,6 +99,10 @@ function toBalanceReceipt(receipt: HomeFeedReceipt): HomeBalanceReceipt {
 
 export default function HomeScreen() {
   const router = useRouter();
+  const params = useLocalSearchParams<{ settledNotice?: string; settledMerchant?: string; settledMinor?: string }>();
+  const settledMinor = Array.isArray(params.settledMinor) ? params.settledMinor[0] : params.settledMinor;
+  const settledMerchant = Array.isArray(params.settledMerchant) ? params.settledMerchant[0] : params.settledMerchant;
+  const showSettledNotice = (Array.isArray(params.settledNotice) ? params.settledNotice[0] : params.settledNotice) === '1';
   const { session, ready } = useSupabaseSession();
   const userId = session?.user.id ?? null;
   const [feed, setFeed] = useState<HomeFeedReceipt[] | null>(null);
@@ -191,7 +196,7 @@ export default function HomeScreen() {
   const balances = feed
     ? computeHomeBalances(feed.map(toBalanceReceipt), userId)
     : EMPTY_BALANCES;
-  const recent = feed?.slice(0, 3) ?? [];
+  const recent = (feed ?? []).filter((receipt) => !isReceiptBalanceSettled(toBalanceReceipt(receipt))).slice(0, 3);
   const identity = resolveMemberIdentity({
     metadata: session?.user.user_metadata,
     profileFullName,
@@ -256,6 +261,20 @@ export default function HomeScreen() {
             />
           )}
         >
+          {showSettledNotice ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Dismiss settled confirmation"
+              onPress={() => {
+                router.setParams({ settledNotice: '', settledMerchant: '', settledMinor: '' });
+              }}
+              style={styles.settledNotice}
+            >
+              <Text style={styles.settledNoticeText}>
+                {`✓ ${settledMerchant || 'Bill'} (${formatPence(Number(settledMinor) || 0)}) settled`}
+              </Text>
+            </Pressable>
+          ) : null}
           {error ? (
             <View style={styles.errorBanner}>
               <Text style={styles.errorText}>{error}</Text>
@@ -320,7 +339,7 @@ export default function HomeScreen() {
                       <Ionicons name="receipt-outline" size={22} color={theme.colors.textSecondary} />
                     </View>
                     <Text style={styles.emptyTitle}>No splits yet</Text>
-                    <Text style={styles.emptyBody}>Scan a bill to itemise it with the people you were with. Settled and open splits will show up here.</Text>
+                    <Text style={styles.emptyBody}>Scan a bill to itemise it with the people you were with. Settled bills stay in History.</Text>
                     <Pressable
                       accessibilityRole="button"
                       accessibilityLabel="Scan a bill"
@@ -787,6 +806,15 @@ const styles = StyleSheet.create({
     backgroundColor: theme.colors.accent,
   },
   primaryButtonText: { fontSize: 15, lineHeight: 20, fontWeight: '700', color: theme.colors.accentText },
+  settledNotice: {
+    marginHorizontal: 16,
+    marginBottom: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    borderRadius: 14,
+    backgroundColor: theme.colors.positiveSubtle,
+  },
+  settledNoticeText: { color: theme.colors.positive, fontSize: 15, fontWeight: '700', fontVariant: ['tabular-nums'] },
   errorBanner: {
     marginHorizontal: 16,
     marginBottom: 12,

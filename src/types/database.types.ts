@@ -131,6 +131,14 @@ export interface Receipt {
   service_split_mode?: 'proportional' | 'equal' | null;
   /** Reconciliation state from the scan. Null until the ledger writes one. */
   reconciliation_status?: string | null;
+  /** Date printed on the bill, YYYY-MM-DD. Null when it was covered or never read. */
+  scanned_on?: string | null;
+  /** FULL when scanned_on is visible. PARTIAL_OCCLUDED when the date could not be read. */
+  date_confidence?: 'FULL' | 'PARTIAL_OCCLUDED' | null;
+  /** VAT printed below the total. Informational only, and null on older bills. */
+  informational_vat_pence?: number | null;
+  /** How service is shared. Null falls back to service_split_mode. */
+  service_assignment?: 'proportional' | 'equal' | 'claim' | null;
 }
 
 /**

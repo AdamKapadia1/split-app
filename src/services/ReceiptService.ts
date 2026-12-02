@@ -33,7 +33,7 @@ const MONEY_LIMIT = 99_999_999.99;
 
 type ReceiptServiceCode = 'INSERT_FAILED' | 'UPDATE_FAILED' | 'FETCH_FAILED' | 'CLAIM_FAILED' | 'SAVE_FAILED' | 'SETTLE_FAILED' | 'VALIDATION_ERROR' | 'NOT_CONFIGURED';
 
-const RECEIPT_COLUMNS = 'id, host_id, paid_by, group_id, merchant_name, restaurant_name, website, currency_code, subtotal, tax_amount, service_charge, tip_amount, total_amount, image_url, image_path, status, settled_at, settled_by, created_at, claimable_subtotal_pence, service_charge_pence, discount_pence, grand_total_pence, variance_pence, table_headcount, service_split_mode, reconciliation_status';
+const RECEIPT_COLUMNS = 'id, host_id, paid_by, group_id, merchant_name, restaurant_name, website, currency_code, subtotal, tax_amount, service_charge, tip_amount, total_amount, image_url, image_path, status, settled_at, settled_by, created_at, claimable_subtotal_pence, service_charge_pence, discount_pence, grand_total_pence, variance_pence, table_headcount, service_split_mode, reconciliation_status, scanned_on, date_confidence, informational_vat_pence, service_assignment';
 
 const CLAIM_COLUMNS = 'id, bill_id, bill_item_id, claimant_user_id, guest_session_id, claimant_display_name, claimed_ticks, allocated_pence, status';
 
@@ -41,6 +41,15 @@ type ReceiptTotalsUpdate = Partial<
   Pick<Receipt, 'subtotal' | 'tax_amount' | 'service_charge' | 'total_amount' | 'status' | 'merchant_name'> & {
     restaurant_name?: string | null;
     website?: string | null;
+    claimable_subtotal_pence?: number | null;
+    service_charge_pence?: number | null;
+    discount_pence?: number | null;
+    grand_total_pence?: number | null;
+    variance_pence?: number | null;
+    reconciliation_status?: string | null;
+    scanned_on?: string | null;
+    date_confidence?: 'FULL' | 'PARTIAL_OCCLUDED' | null;
+    informational_vat_pence?: number | null;
   }
 >;
 
@@ -102,6 +111,9 @@ export class ReceiptService {
         price: requireMoney(item.price, `items[${index}].price`),
         quantity: requireQuantity(item.quantity ?? 1, index),
         is_tax_exempt: requireBoolean(item.is_tax_exempt ?? false, index),
+        ...(typeof item.line_total_pence === 'number' && Number.isSafeInteger(item.line_total_pence) && item.line_total_pence >= 0
+          ? { line_total_pence: item.line_total_pence }
+          : {}),
       }));
 
       const client = requireClient();
@@ -303,20 +315,22 @@ export class ReceiptService {
 
   async updateSplitSettings(
     receiptId: string,
-    settings: { tableHeadcount: number | null; serviceSplitMode: 'proportional' | 'equal' },
+    settings: { tableHeadcount: number | null; serviceSplitMode: 'proportional' | 'equal' | 'claim' },
   ): Promise<void> {
     try {
       const id = requireId(receiptId, 'receiptId');
       if (settings.tableHeadcount != null && (!Number.isInteger(settings.tableHeadcount) || settings.tableHeadcount < 1 || settings.tableHeadcount > 50)) {
         throw new ReceiptServiceError('VALIDATION_ERROR', 'tableHeadcount must be from 1 to 50.');
       }
-      if (settings.serviceSplitMode !== 'proportional' && settings.serviceSplitMode !== 'equal') {
+      if (settings.serviceSplitMode !== 'proportional' && settings.serviceSplitMode !== 'equal' && settings.serviceSplitMode !== 'claim') {
         throw new ReceiptServiceError('VALIDATION_ERROR', 'serviceSplitMode is invalid.');
       }
       const client = requireClient();
+      const legacyMode = settings.serviceSplitMode === 'claim' ? 'proportional' : settings.serviceSplitMode;
       const { error } = await client.from('receipts').update({
         table_headcount: settings.tableHeadcount,
-        service_split_mode: settings.serviceSplitMode,
+        service_split_mode: legacyMode,
+        service_assignment: settings.serviceSplitMode,
       }).eq('id', id);
       if (error) throw new ReceiptServiceError('UPDATE_FAILED', error.message, error);
     } catch (caught) {
@@ -698,6 +712,32 @@ function normalizeTotals(updates: ReceiptTotalsUpdate): ReceiptTotalsUpdate {
     payload.status = updates.status;
   }
 
+  const penceFields = ['claimable_subtotal_pence', 'service_charge_pence', 'discount_pence', 'grand_total_pence', 'variance_pence', 'informational_vat_pence'] as const;
+  for (const field of penceFields) {
+    if (updates[field] !== undefined) {
+      const value = updates[field];
+      if (value !== null && (typeof value !== 'number' || !Number.isSafeInteger(value))) {
+        throw new ReceiptServiceError('VALIDATION_ERROR', `${field} must be an integer number of pence.`);
+      }
+      payload[field] = value;
+    }
+  }
+  if (updates.reconciliation_status !== undefined) {
+    payload.reconciliation_status = updates.reconciliation_status;
+  }
+  if (updates.scanned_on !== undefined) {
+    if (updates.scanned_on !== null && !/^\d{4}-\d{2}-\d{2}$/.test(updates.scanned_on)) {
+      throw new ReceiptServiceError('VALIDATION_ERROR', 'scanned_on must be YYYY-MM-DD.');
+    }
+    payload.scanned_on = updates.scanned_on;
+  }
+  if (updates.date_confidence !== undefined) {
+    if (updates.date_confidence !== null && updates.date_confidence !== 'FULL' && updates.date_confidence !== 'PARTIAL_OCCLUDED') {
+      throw new ReceiptServiceError('VALIDATION_ERROR', 'date_confidence is invalid.');
+    }
+    payload.date_confidence = updates.date_confidence;
+  }
+
   if (Object.keys(payload).length === 0) throw new ReceiptServiceError('VALIDATION_ERROR', 'updateReceiptTotals requires at least one field.');
   return payload;
 }
@@ -732,6 +772,10 @@ function parseReceipt(value: unknown, code: ReceiptServiceCode): StoredReceipt {
     table_headcount: readOptionalInt(row, 'table_headcount'),
     service_split_mode: readSplitMode(row.service_split_mode),
     reconciliation_status: readLooseString(row.reconciliation_status),
+    scanned_on: readLooseString(row.scanned_on),
+    date_confidence: readDateConfidence(row.date_confidence),
+    informational_vat_pence: readOptionalInt(row, 'informational_vat_pence'),
+    service_assignment: readServiceAssignment(row.service_assignment),
   };
 }
 
@@ -887,6 +931,16 @@ function readLooseString(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
+}
+
+function readDateConfidence(value: unknown): 'FULL' | 'PARTIAL_OCCLUDED' | null {
+  if (value === 'FULL' || value === 'PARTIAL_OCCLUDED') return value;
+  return null;
+}
+
+function readServiceAssignment(value: unknown): 'proportional' | 'equal' | 'claim' | null {
+  if (value === 'proportional' || value === 'equal' || value === 'claim') return value;
+  return null;
 }
 
 function readSplitMode(value: unknown): 'proportional' | 'equal' | null {

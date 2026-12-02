@@ -163,6 +163,9 @@ export function parseSharedBill(value: unknown): SharedBill {
       createdAt: text(bill.created_at, text(bill.bill_date, '')),
       hostConfirmedAt: typeof bill.host_confirmed_at === 'string' ? bill.host_confirmed_at : null,
       viewerIsHost: bill.viewer_is_host === true,
+      informationalVatPence: pence(bill.informational_vat_pence),
+      serviceAssignment: serviceAssignment(bill.service_assignment),
+      serviceClaimedBy: typeof bill.service_claimed_by === 'string' ? bill.service_claimed_by : null,
     },
     owner: {
       displayName: publicHostLabel(text(owner.host_display_name, text(owner.display_name, 'Host'))),
@@ -179,12 +182,17 @@ function parseItem(value: unknown): SharedBillItem {
     throw new BillShareServiceError('FAILED', 'Could not load this split.');
   }
   const quantity = pence(row.quantity);
+  const count = quantity > 0 ? quantity : 1;
+  const unit = pence(row.unit_price_pence);
+  const total = pence(row.total_price_pence);
+  const line = row.line_total_pence == null ? (total > 0 ? total : unit * count) : pence(row.line_total_pence);
   return {
     id: row.id,
     name: text(row.name, 'Item'),
-    quantity: quantity > 0 ? quantity : 1,
-    unitPricePence: pence(row.unit_price_pence),
-    totalPricePence: pence(row.total_price_pence),
+    quantity: count,
+    unitPricePence: unit,
+    totalPricePence: total > 0 ? total : line,
+    lineTotalPence: line,
     claimedBy: Array.isArray(row.claimed_by) ? row.claimed_by.map(parseClaimant) : [],
   };
 }
@@ -200,6 +208,7 @@ function parseClaimant(value: unknown): SharedClaimant {
     displayName,
     userId: typeof row.user_id === 'string' ? row.user_id : null,
     isHost: parseIsHost(row, displayName),
+    claimedTwelfths: row.claimed_twelfths == null ? null : pence(row.claimed_twelfths),
   };
 }
 
@@ -248,6 +257,11 @@ function parseIsHost(row: Record<string, unknown>, displayName: string): boolean
     userId: typeof row.user_id === 'string' ? row.user_id : null,
     displayName,
   });
+}
+
+function serviceAssignment(value: unknown): 'proportional' | 'equal' | 'claim' {
+  if (value === 'equal' || value === 'claim' || value === 'proportional') return value;
+  return 'proportional';
 }
 
 function parsePayout(value: unknown): SharePayoutDetails | null {
