@@ -1,0 +1,166 @@
+import { formatPence } from '@/utils/money';
+import type { ServiceAssignment } from '@/utils/receiptLedger';
+import { allocateLargestRemainder } from '@/utils/sharedSplitMath';
+
+export type SplitClaimShare = {
+  participantKey: string;
+  allocatedPence: number;
+};
+
+export type SplitParticipantTotal = {
+  key: string;
+  itemsMinor: number;
+  serviceMinor: number;
+  totalMinor: number;
+};
+
+export type SplitLedger = {
+  totals: Record<string, SplitParticipantTotal>;
+  unassignedMinor: number;
+  itemUnassignedMinor: number;
+  serviceUnassignedMinor: number;
+};
+
+/**
+ * One ledger for the participant pills and the footer share.
+ * `totalMinor` is items plus that person's service share.
+ */
+export function splitParticipantTotals(input: {
+  participantKeys: readonly string[];
+  claims: readonly SplitClaimShare[];
+  itemTotalMinor: number;
+  serviceMinor: number;
+  serviceMode: ServiceAssignment;
+  serviceClaimKey: string | null;
+}): SplitLedger {
+  const assignedByKey: Record<string, number> = {};
+  for (const claim of input.claims) {
+    const amount = Math.round(claim.allocatedPence);
+    assignedByKey[claim.participantKey] = (assignedByKey[claim.participantKey] ?? 0) + amount;
+  }
+  const itemsAssignedMinor = Object.values(assignedByKey).reduce((sum, amount) => sum + amount, 0);
+  const serviceMinor = Math.max(0, Math.round(input.serviceMinor));
+  const serviceWeights: Record<string, number> = {};
+  for (const key of input.participantKeys) {
+    serviceWeights[key] = input.serviceMode === 'equal' ? 1 : (assignedByKey[key] ?? 0);
+  }
+  const proportional = serviceMinor > 0 && input.serviceMode !== 'claim'
+    ? allocateLargestRemainder(serviceMinor, serviceWeights)
+    : {};
+
+  const totals: Record<string, SplitParticipantTotal> = {};
+  let serviceAssignedMinor = 0;
+  for (const key of input.participantKeys) {
+    const itemsMinor = assignedByKey[key] ?? 0;
+    let personService = 0;
+    if (serviceMinor > 0) {
+      if (input.serviceMode === 'claim') personService = key === input.serviceClaimKey ? serviceMinor : 0;
+      else personService = proportional[key] ?? 0;
+    }
+    serviceAssignedMinor += personService;
+    totals[key] = {
+      key,
+      itemsMinor,
+      serviceMinor: personService,
+      totalMinor: itemsMinor + personService,
+    };
+  }
+
+  const itemUnassignedMinor = Math.max(0, Math.round(input.itemTotalMinor) - itemsAssignedMinor);
+  const serviceUnassignedMinor = Math.max(0, serviceMinor - serviceAssignedMinor);
+  return {
+    totals,
+    itemUnassignedMinor,
+    serviceUnassignedMinor,
+    unassignedMinor: itemUnassignedMinor + serviceUnassignedMinor,
+  };
+}
+
+export function participantSharePaid(input: {
+  totalMinor: number;
+  markedTotalMinor: number | null;
+  isPayer: boolean;
+}): boolean {
+  if (input.totalMinor <= 0) return true;
+  if (input.isPayer) return true;
+  return input.markedTotalMinor === input.totalMinor;
+}
+
+export type SplitFooterAction = 'assign' | 'mark-paid' | 'settle' | 'home';
+
+export type SplitFooterParticipant = {
+  key: string;
+  name: string;
+  isYou: boolean;
+  totalMinor: number;
+  paid: boolean;
+};
+
+export type SplitFooterCta = {
+  action: SplitFooterAction;
+  label: string;
+  hint: string | null;
+  enabled: boolean;
+  participantKey: string | null;
+};
+
+export function splitFooterCta(input: {
+  unassignedMinor: number;
+  settled: boolean;
+  selectedKey: string | null;
+  participants: readonly SplitFooterParticipant[];
+}): SplitFooterCta {
+  if (input.settled) {
+    return {
+      action: 'home',
+      label: 'Back to Home',
+      hint: null,
+      enabled: true,
+      participantKey: null,
+    };
+  }
+
+  const unassignedMinor = Math.max(0, Math.round(input.unassignedMinor));
+  if (unassignedMinor > 0) {
+    const amount = formatPence(unassignedMinor);
+    return {
+      action: 'assign',
+      label: `Assign remaining ${amount}`,
+      hint: `Assign the remaining ${amount} before you can settle.`,
+      enabled: true,
+      participantKey: null,
+    };
+  }
+
+  const unpaid = input.participants.filter((person) => person.totalMinor > 0 && !person.paid);
+  const selectedUnpaid = unpaid.find((person) => person.key === input.selectedKey);
+  const next = selectedUnpaid ?? unpaid[0] ?? null;
+  if (next) {
+    return {
+      action: 'mark-paid',
+      label: markPaidLabel(next),
+      hint: 'Settle unlocks once every share is paid.',
+      enabled: true,
+      participantKey: next.key,
+    };
+  }
+
+  return {
+    action: 'settle',
+    label: 'Settle bill',
+    hint: null,
+    enabled: true,
+    participantKey: null,
+  };
+}
+
+/** Full-bill settlement is allowed only from the settle action at a zero unassigned balance. */
+export function footerCanSettle(cta: SplitFooterCta, unassignedMinor: number): boolean {
+  return cta.action === 'settle' && cta.enabled && Math.round(unassignedMinor) === 0;
+}
+
+function markPaidLabel(person: { name: string; isYou: boolean }): string {
+  if (person.isYou) return 'Mark your share paid';
+  const first = person.name.trim().split(/\s+/).filter(Boolean)[0] ?? 'their';
+  return `Mark ${first}'s share paid`;
+}
