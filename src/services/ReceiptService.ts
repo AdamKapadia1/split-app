@@ -33,7 +33,7 @@ const MONEY_LIMIT = 99_999_999.99;
 
 type ReceiptServiceCode = 'INSERT_FAILED' | 'UPDATE_FAILED' | 'FETCH_FAILED' | 'CLAIM_FAILED' | 'SAVE_FAILED' | 'SETTLE_FAILED' | 'VALIDATION_ERROR' | 'NOT_CONFIGURED';
 
-const RECEIPT_COLUMNS = 'id, host_id, paid_by, group_id, merchant_name, restaurant_name, website, currency_code, subtotal, tax_amount, service_charge, tip_amount, total_amount, image_url, image_path, status, settled_at, settled_by, created_at, claimable_subtotal_pence, service_charge_pence, discount_pence, grand_total_pence, variance_pence, table_headcount, service_split_mode, reconciliation_status, scanned_on, date_confidence, informational_vat_pence, service_assignment';
+const RECEIPT_COLUMNS = 'id, host_id, paid_by, group_id, merchant_name, restaurant_name, website, currency_code, subtotal, tax_amount, service_charge, tip_amount, total_amount, image_url, image_path, status, settled_at, settled_by, created_at, claimable_subtotal_pence, service_charge_pence, discount_pence, grand_total_pence, variance_pence, table_headcount, service_split_mode, reconciliation_status, scanned_on, date_confidence, informational_vat_pence, service_assignment, service_party_size, service_claim_key';
 
 const CLAIM_COLUMNS = 'id, bill_id, bill_item_id, claimant_user_id, guest_session_id, claimant_display_name, claimed_ticks, allocated_pence, status';
 
@@ -315,26 +315,69 @@ export class ReceiptService {
 
   async updateSplitSettings(
     receiptId: string,
-    settings: { tableHeadcount: number | null; serviceSplitMode: 'proportional' | 'equal' | 'claim' },
+    settings: {
+      tableHeadcount: number | null;
+      serviceSplitMode: 'proportional' | 'equal' | 'claim' | 'table';
+      servicePartySize?: number | null;
+      serviceClaimKey?: string | null;
+    },
   ): Promise<void> {
     try {
       const id = requireId(receiptId, 'receiptId');
       if (settings.tableHeadcount != null && (!Number.isInteger(settings.tableHeadcount) || settings.tableHeadcount < 1 || settings.tableHeadcount > 50)) {
         throw new ReceiptServiceError('VALIDATION_ERROR', 'tableHeadcount must be from 1 to 50.');
       }
-      if (settings.serviceSplitMode !== 'proportional' && settings.serviceSplitMode !== 'equal' && settings.serviceSplitMode !== 'claim') {
+      const mode = settings.serviceSplitMode;
+      if (mode !== 'proportional' && mode !== 'equal' && mode !== 'claim' && mode !== 'table') {
         throw new ReceiptServiceError('VALIDATION_ERROR', 'serviceSplitMode is invalid.');
       }
+      const party = settings.servicePartySize ?? null;
+      if (mode === 'table' && (party == null || !Number.isInteger(party) || party < 1 || party > 50)) {
+        throw new ReceiptServiceError('VALIDATION_ERROR', 'servicePartySize must be from 1 to 50.');
+      }
+      const claimKey = settings.serviceClaimKey?.trim() || null;
+      if (claimKey && claimKey.length > 80) {
+        throw new ReceiptServiceError('VALIDATION_ERROR', 'serviceClaimKey is too long.');
+      }
       const client = requireClient();
-      const legacyMode = settings.serviceSplitMode === 'claim' ? 'proportional' : settings.serviceSplitMode;
+      // Build 14 only accepts proportional or equal on service_split_mode.
+      // 1 of N is stored as equal plus service_party_size. Claim stays proportional there.
+      const legacyMode = mode === 'table' || mode === 'equal' ? 'equal' : 'proportional';
+      const assignment = mode === 'table' ? 'equal' : mode;
       const { error } = await client.from('receipts').update({
         table_headcount: settings.tableHeadcount,
         service_split_mode: legacyMode,
-        service_assignment: settings.serviceSplitMode,
+        service_assignment: assignment,
+        service_party_size: mode === 'table' ? party : null,
+        service_claim_key: mode === 'claim' ? claimKey : null,
       }).eq('id', id);
       if (error) throw new ReceiptServiceError('UPDATE_FAILED', error.message, error);
     } catch (caught) {
       throw logged('updateSplitSettings', 'UPDATE_FAILED', 'Could not save split settings.', caught);
+    }
+  }
+
+  /** Puts a host-added person on the shared bill before they claim anything. */
+  async ensureShareGuest(receiptId: string, guestSessionId: string, displayName: string): Promise<void> {
+    try {
+      const id = requireId(receiptId, 'receiptId');
+      const session = guestSessionId.trim();
+      const name = displayName.trim();
+      if (!/^[0-9a-f-]{8,80}$/i.test(session)) {
+        throw new ReceiptServiceError('VALIDATION_ERROR', 'guestSessionId is invalid.');
+      }
+      if (!name || name.length > 40) {
+        throw new ReceiptServiceError('VALIDATION_ERROR', 'Guest name must be 1 to 40 characters.');
+      }
+      const client = requireClient();
+      const { error } = await client.rpc('ensure_share_guest', {
+        p_receipt_id: id,
+        p_guest_session_id: session,
+        p_display_name: name,
+      });
+      if (error) throw new ReceiptServiceError('UPDATE_FAILED', error.message, error);
+    } catch (caught) {
+      throw logged('ensureShareGuest', 'UPDATE_FAILED', 'Could not add that person to the shared bill.', caught);
     }
   }
 
@@ -776,6 +819,8 @@ function parseReceipt(value: unknown, code: ReceiptServiceCode): StoredReceipt {
     date_confidence: readDateConfidence(row.date_confidence),
     informational_vat_pence: readOptionalInt(row, 'informational_vat_pence'),
     service_assignment: readServiceAssignment(row.service_assignment),
+    service_party_size: readPartySize(row.service_party_size),
+    service_claim_key: readClaimKey(row.service_claim_key),
   };
 }
 
@@ -941,6 +986,19 @@ function readDateConfidence(value: unknown): 'FULL' | 'PARTIAL_OCCLUDED' | null 
 function readServiceAssignment(value: unknown): 'proportional' | 'equal' | 'claim' | null {
   if (value === 'proportional' || value === 'equal' || value === 'claim') return value;
   return null;
+}
+
+function readPartySize(value: unknown): number | null {
+  const parsed = typeof value === 'number' ? value : typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value) : null;
+  if (parsed == null || !Number.isInteger(parsed) || parsed < 1 || parsed > 50) return null;
+  return parsed;
+}
+
+function readClaimKey(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 80) return null;
+  return trimmed;
 }
 
 function readSplitMode(value: unknown): 'proportional' | 'equal' | null {

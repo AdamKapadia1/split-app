@@ -139,6 +139,13 @@ export interface Receipt {
   informational_vat_pence?: number | null;
   /** How service is shared. Null falls back to service_split_mode. */
   service_assignment?: 'proportional' | 'equal' | 'claim' | null;
+  /**
+   * Denominator for a 1-of-N table service split.
+   * Null keeps the legacy proportional or even split. Build 14 ignores this column.
+   */
+  service_party_size?: number | null;
+  /** Host-app key for who claimed the service: a user id or `guest:<session>`. */
+  service_claim_key?: string | null;
 }
 
 /**

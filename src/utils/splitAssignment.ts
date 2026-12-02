@@ -41,14 +41,12 @@ export function remainingCapacityLabel(input: {
     return name ? `Claimed by ${name}` : 'Fully claimed';
   }
   if (input.mode === 'units') {
-    const totalUnits = Math.max(1, Math.round(total / TICKS_PER_UNIT));
-    const claimedUnits = Math.max(0, Math.round(claimed / TICKS_PER_UNIT));
-    const left = Math.max(0, totalUnits - claimedUnits);
+    const totalUnits = Math.max(1, input.quantity);
+    const left = Math.floor(Math.max(0, total - claimed) / TICKS_PER_UNIT);
     if (left <= 0) {
       const name = input.claimantName?.trim();
       return name ? `Claimed by ${name}` : 'Fully claimed';
     }
-    if (left === 1) return '1 left';
     return `${left} of ${totalUnits} left`;
   }
   if (claimed === 0) return '1 left';

@@ -1,10 +1,11 @@
 import { allocateLargestRemainder, splitEquallyDeterministic } from '@/utils/sharedSplitMath';
 import { vatIncludedCaption } from '@/utils/receiptLedger';
+import { tableServiceShares, type TableSeat } from '@/utils/tableService';
 
 /** One unit is 12 twelfths, so 1/2, 1/3, and 1/4 of a unit are 6, 4, and 3. */
 export const TWELFTHS_PER_UNIT = 12;
 
-export type GuestServiceMode = 'proportional' | 'equal' | 'claim';
+export type GuestServiceMode = 'proportional' | 'equal' | 'claim' | 'table';
 
 export type GuestUnitClaim = {
   participantId: string;
@@ -16,10 +17,12 @@ export function fractionTwelfths(denominator: 2 | 3 | 4): number {
   return TWELFTHS_PER_UNIT / denominator;
 }
 
-export function unitsLeftLabel(remainingTwelfths: number): string {
+export function unitsLeftLabel(remainingTwelfths: number, quantity = 0): string {
   if (remainingTwelfths <= 0) return 'Claimed';
   const whole = Math.floor(remainingTwelfths / TWELFTHS_PER_UNIT);
   if (whole <= 0) return 'Split';
+  const total = Math.trunc(quantity);
+  if (total > 1) return `${whole} of ${total} left`;
   return whole === 1 ? '1 left' : `${whole} left`;
 }
 
@@ -94,6 +97,8 @@ export function guestBillLedger(input: {
   serviceMinor: number;
   serviceMode: GuestServiceMode;
   serviceClaimedBy: string | null;
+  servicePartySize?: number | null;
+  serviceSeats?: readonly TableSeat[];
   participantIds: readonly string[];
   items: readonly {
     lineTotalMinor: number;
@@ -128,6 +133,20 @@ export function guestBillLedger(input: {
         serviceShares[input.serviceClaimedBy] = service;
         unassignedService = 0;
       }
+    } else if (input.serviceMode === 'table') {
+      const seats = input.serviceSeats ?? participants.map((id) => ({
+        id,
+        isHost: false,
+        name: id,
+        tieBreak: id,
+      }));
+      const table = tableServiceShares({
+        totalPence: service,
+        partySize: input.servicePartySize ?? Math.max(1, seats.length),
+        seats,
+      });
+      for (const id of participants) serviceShares[id] = table.shares[id] ?? 0;
+      unassignedService = table.unassignedPence;
     } else if (input.serviceMode === 'equal') {
       const weights: Record<string, number> = {};
       for (const id of participants) weights[id] = 1;

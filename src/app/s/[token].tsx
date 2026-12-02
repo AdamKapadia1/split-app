@@ -40,7 +40,6 @@ import {
 import { formatPence } from '@/utils/money';
 import { computeSplitLedger } from '@/utils/settlements';
 import { beginLocalMutation, captureEpoch, createSyncGate, finishLocalMutation, mayApplyRemoteSnapshot } from '@/utils/splitSync';
-import { reconcileSharedBill } from '@/utils/sharedSplitMath';
 import { allocateUnitMinor } from '@/utils/receiptLedger';
 import {
   fractionTwelfths,
@@ -216,57 +215,10 @@ export default function SharedSplitScreen() {
     }
   }
 
-  async function toggleItem(itemId: string) {
-    if (!bill || busy.current) return;
-    if (!participantId) {
-      setNotice('Choose your name, or add it, before tapping an item.');
-      setAdding(true);
-      return;
-    }
-    if (person?.isHost && !bill.bill.viewerIsHost) {
-      setNotice('The host confirms their own items.');
-      return;
-    }
-    if (person?.isHost && bill.bill.viewerIsHost) {
-      const serverIds = hostItemIds(bill);
-      const current = hostDraft ?? serverIds;
-      const next = current.includes(itemId) ? current.filter((id) => id !== itemId) : [...current, itemId];
-      setHostDraft(sameIds(next, serverIds) ? null : next);
-      setNotice(null);
-      return;
-    }
-    const release = tryAcquireLocks([busy]);
-    if (!release) return;
-    const previous = bill;
-    beginLocalMutation(syncGate.current);
-    setBusyItemId(itemId);
-    setNotice(null);
-    setBill(optimisticClaim(bill, participantId, itemId));
-    try {
-      const next = await billShareService.mutateSharedBill(token, 'toggle_item_claim', {
-        item_id: itemId,
-        participant_id: participantId,
-      });
-      if (!next) {
-        setBill(previous);
-        setPhase('invalid');
-        return;
-      }
-      setBill(next);
-    } catch (error) {
-      setBill(previous);
-      setNotice(error instanceof BillShareServiceError ? error.message : 'Could not update that item.');
-    } finally {
-      release();
-      finishLocalMutation(syncGate.current);
-      setBusyItemId(null);
-    }
-  }
-
   async function setTwelfths(itemId: string, twelfths: number) {
     if (!bill || !participantId || busy.current) return;
-    if (person?.isHost) {
-      setNotice('The host confirms their own items.');
+    if (person?.isHost && !bill.bill.viewerIsHost) {
+      setNotice('The host claims their own items.');
       return;
     }
     const release = tryAcquireLocks([busy]);
@@ -294,6 +246,26 @@ export default function SharedSplitScreen() {
       release();
       finishLocalMutation(syncGate.current);
       setBusyItemId(null);
+    }
+  }
+
+  async function setTableSize(nextSize: number) {
+    if (!bill || !bill.bill.viewerIsHost || busy.current) return;
+    const size = Math.min(50, Math.max(1, Math.trunc(nextSize)));
+    const release = tryAcquireLocks([busy]);
+    if (!release) return;
+    const previous = bill;
+    beginLocalMutation(syncGate.current);
+    setNotice(null);
+    try {
+      const next = await billShareService.mutateSharedBill(token, 'set_service_table', { party_size: size });
+      if (next) setBill(next);
+    } catch (error) {
+      setBill(previous);
+      setNotice(error instanceof BillShareServiceError ? error.message : 'Could not save the service split.');
+    } finally {
+      release();
+      finishLocalMutation(syncGate.current);
     }
   }
 
@@ -499,11 +471,19 @@ export default function SharedSplitScreen() {
     hostConfirmed,
     hostPreviewItemIds: bill.bill.viewerIsHost && person?.isHost ? selectedHostItems : undefined,
   }) : null;
+  const serviceSeats = bill ? bill.participants.map((entry) => ({
+    id: entry.id,
+    isHost: entry.isHost,
+    name: entry.displayName,
+    tieBreak: entry.guestSessionId ?? entry.userId ?? entry.id,
+  })) : [];
   const guestLedger = bill ? guestBillLedger({
     printedTotalMinor: bill.bill.totalPence,
     serviceMinor: bill.bill.serviceChargePence,
     serviceMode: bill.bill.serviceAssignment,
     serviceClaimedBy: bill.bill.serviceClaimedBy,
+    servicePartySize: bill.bill.servicePartySize,
+    serviceSeats,
     participantIds: bill.participants.map((entry) => entry.id),
     items: bill.items.map((item) => ({
       lineTotalMinor: item.lineTotalPence,
@@ -652,7 +632,8 @@ export default function SharedSplitScreen() {
                     key={entry.id}
                     accessibilityRole="button"
                     accessibilityLabel={entry.isHost ? `${hostName}, paid the bill` : label}
-                    accessibilityState={{ selected }}
+                    accessibilityState={{ selected, disabled: false }}
+                    disabled={false}
                     onPress={() => {
                       remember(entry.id);
                       setNotice(null);
@@ -698,31 +679,24 @@ export default function SharedSplitScreen() {
                 const mineUnits = Math.floor(mineTwelfths / TWELFTHS_PER_UNIT);
                 const units = allocateUnitMinor(item.lineTotalPence, item.quantity);
                 const each = units[0] ?? 0;
-                const hostSelecting = Boolean(person?.isHost && bill.bill.viewerIsHost);
+                const canEdit = Boolean(participantId) && (!person?.isHost || bill.bill.viewerIsHost);
                 return (
                   <View
                     key={item.id}
                     style={[styles.item, mine && styles.itemMine]}
                   >
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityState={{ selected: Boolean(mine), busy: busyItemId === item.id, disabled: mutating || !hostSelecting }}
-                      disabled={mutating || !hostSelecting}
-                      onPress={() => { if (hostSelecting) void toggleItem(item.id); }}
-                    >
-                      <View style={styles.itemTop}>
-                        <View style={styles.itemNameRow}>
-                          <View style={styles.qty}><Text style={styles.qtyText}>{`${item.quantity}×`}</Text></View>
-                          <View style={styles.itemCopy}>
-                            <Text style={styles.itemName}>{item.name}</Text>
-                            {item.quantity > 1 ? <Text style={styles.each}>{`${formatPence(each)} each`}</Text> : null}
-                          </View>
+                    <View style={styles.itemTop}>
+                      <View style={styles.itemNameRow}>
+                        <View style={styles.qty}><Text style={styles.qtyText}>{`${item.quantity}×`}</Text></View>
+                        <View style={styles.itemCopy}>
+                          <Text style={styles.itemName}>{item.name}</Text>
+                          {item.quantity > 1 ? <Text style={styles.each}>{`${formatPence(each)} each`}</Text> : null}
                         </View>
-                        <Text style={styles.itemPrice}>{formatPence(item.lineTotalPence)}</Text>
                       </View>
-                    </Pressable>
-                    <Text style={styles.splitNote}>{unitsLeftLabel(allocation.remainingTwelfths)}</Text>
-                    {hostSelecting ? null : (
+                      <Text style={styles.itemPrice}>{formatPence(item.lineTotalPence)}</Text>
+                    </View>
+                    <Text style={styles.splitNote}>{unitsLeftLabel(allocation.remainingTwelfths, item.quantity)}</Text>
+                    {canEdit ? (
                       <View style={styles.controls}>
                         <Pressable
                           accessibilityRole="button"
@@ -759,7 +733,9 @@ export default function SharedSplitScreen() {
                           );
                         })}
                       </View>
-                    )}
+                    ) : person?.isHost ? (
+                      <Text style={styles.meta}>The host claims their own items.</Text>
+                    ) : null}
                     {item.claimedBy.length > 0 ? (
                       <View style={styles.avatars}>
                         {item.claimedBy.map((entry) => (
@@ -778,8 +754,32 @@ export default function SharedSplitScreen() {
                     <Text style={styles.itemName}>Service charge</Text>
                     <Text style={styles.itemPrice}>{formatPence(bill.bill.serviceChargePence)}</Text>
                   </View>
-                  <Text style={styles.splitNote}>{serviceModeLabel(bill.bill.serviceAssignment)}</Text>
-                  {bill.bill.serviceAssignment === 'claim' && !(person?.isHost) ? (
+                  <Text style={styles.splitNote}>{serviceModeLabel(bill.bill.serviceAssignment, bill.bill.servicePartySize)}</Text>
+                  {bill.bill.viewerIsHost ? (
+                    <View style={styles.controls}>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel="Fewer people on the service split"
+                        disabled={mutating || tablePartySize(bill) <= 1}
+                        onPress={() => { void setTableSize(tablePartySize(bill) - 1); }}
+                        style={styles.step}
+                      >
+                        <Text style={styles.stepText}>−</Text>
+                      </Pressable>
+                      <Text style={styles.stepCount}>{tablePartySize(bill)}</Text>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel="More people on the service split"
+                        disabled={mutating || tablePartySize(bill) >= 50}
+                        onPress={() => { void setTableSize(tablePartySize(bill) + 1); }}
+                        style={styles.step}
+                      >
+                        <Text style={styles.stepText}>+</Text>
+                      </Pressable>
+                      <Text style={styles.fractionText}>Split between {tablePartySize(bill)} people</Text>
+                    </View>
+                  ) : null}
+                  {bill.bill.serviceAssignment === 'claim' && (!person?.isHost || bill.bill.viewerIsHost) ? (
                     <Pressable
                       accessibilityRole="button"
                       disabled={mutating || !participantId || bill.bill.serviceClaimedBy === participantId}
@@ -800,7 +800,7 @@ export default function SharedSplitScreen() {
                   <Row label="Claimed items" value={formatPence(myItems)} />
                   {bill.bill.serviceChargePence > 0 ? (
                     <Row
-                      label={serviceModeLabel(bill.bill.serviceAssignment)}
+                      label={serviceModeLabel(bill.bill.serviceAssignment, bill.bill.servicePartySize)}
                       value={formatPence(myService)}
                     />
                   ) : null}
@@ -883,10 +883,16 @@ export default function SharedSplitScreen() {
   );
 }
 
-function serviceModeLabel(mode: 'proportional' | 'equal' | 'claim'): string {
+function serviceModeLabel(mode: 'proportional' | 'equal' | 'claim' | 'table', partySize?: number | null): string {
+  if (mode === 'table') return partySize ? `1 of ${partySize}` : 'Split between the table';
   if (mode === 'equal') return 'Even split';
   if (mode === 'claim') return 'Claimed service';
   return 'Proportional';
+}
+
+function tablePartySize(bill: SharedBill): number {
+  if (bill.bill.serviceAssignment === 'table' && bill.bill.servicePartySize) return bill.bill.servicePartySize;
+  return Math.max(1, bill.participants.length);
 }
 
 function Row({ label, value, strong }: { label: string; value: string; strong?: boolean }) {
@@ -987,37 +993,6 @@ function sameIds(left: readonly string[], right: readonly string[]): boolean {
   const sortedLeft = [...left].sort();
   const sortedRight = [...right].sort();
   return sortedLeft.every((id, index) => id === sortedRight[index]);
-}
-
-function optimisticClaim(bill: SharedBill, participantId: string, itemId: string): SharedBill {
-  const person = bill.participants.find((entry) => entry.id === participantId);
-  const items = bill.items.map((item) => {
-    if (item.id !== itemId || !person) return item;
-    const claimed = item.claimedBy.some((entry) => entry.id === participantId);
-    return {
-      ...item,
-      claimedBy: claimed
-        ? item.claimedBy.filter((entry) => entry.id !== participantId)
-        : [...item.claimedBy, { id: person.id, displayName: person.displayName, userId: person.userId, isHost: person.isHost, claimedTwelfths: null }],
-    };
-  });
-  const math = reconcileSharedBill({
-    items: items.map((item) => ({ id: item.id, pricePence: item.lineTotalPence })),
-    claims: items.flatMap((item) => item.claimedBy.map((entry) => ({ itemId: item.id, participantId: entry.id }))),
-    participantIds: bill.participants.map((entry) => entry.id),
-    totalPence: bill.bill.totalPence,
-    serviceChargePence: bill.bill.serviceChargePence,
-  });
-  return {
-    ...bill,
-    items,
-    participants: bill.participants.map((entry) => ({
-      ...entry,
-      itemsSubtotalPence: math.itemsSubtotal[entry.id] ?? 0,
-      serviceChargePence: math.serviceCharge[entry.id] ?? 0,
-      amountOwedPence: math.amountOwed[entry.id] ?? 0,
-    })),
-  };
 }
 
 function initials(name: string) {
