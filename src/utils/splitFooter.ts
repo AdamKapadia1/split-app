@@ -1,6 +1,7 @@
 import { formatPence } from '@/utils/money';
 import type { ServiceAssignment } from '@/utils/receiptLedger';
 import { allocateLargestRemainder } from '@/utils/sharedSplitMath';
+import { tableServiceShares, type TableSeat } from '@/utils/tableService';
 
 export type SplitClaimShare = {
   participantKey: string;
@@ -32,6 +33,8 @@ export function splitParticipantTotals(input: {
   serviceMinor: number;
   serviceMode: ServiceAssignment;
   serviceClaimKey: string | null;
+  servicePartySize?: number | null;
+  serviceSeats?: readonly TableSeat[];
 }): SplitLedger {
   const assignedByKey: Record<string, number> = {};
   for (const claim of input.claims) {
@@ -40,11 +43,23 @@ export function splitParticipantTotals(input: {
   }
   const itemsAssignedMinor = Object.values(assignedByKey).reduce((sum, amount) => sum + amount, 0);
   const serviceMinor = Math.max(0, Math.round(input.serviceMinor));
+  const tableSplit = input.serviceMode === 'table'
+    ? tableServiceShares({
+      totalPence: serviceMinor,
+      partySize: input.servicePartySize ?? Math.max(1, (input.serviceSeats ?? input.participantKeys).length),
+      seats: input.serviceSeats ?? input.participantKeys.map((key) => ({
+        id: key,
+        isHost: false,
+        name: key,
+        tieBreak: key,
+      })),
+    })
+    : null;
   const serviceWeights: Record<string, number> = {};
   for (const key of input.participantKeys) {
     serviceWeights[key] = input.serviceMode === 'equal' ? 1 : (assignedByKey[key] ?? 0);
   }
-  const proportional = serviceMinor > 0 && input.serviceMode !== 'claim'
+  const proportional = serviceMinor > 0 && input.serviceMode !== 'claim' && input.serviceMode !== 'table'
     ? allocateLargestRemainder(serviceMinor, serviceWeights)
     : {};
 
@@ -55,6 +70,7 @@ export function splitParticipantTotals(input: {
     let personService = 0;
     if (serviceMinor > 0) {
       if (input.serviceMode === 'claim') personService = key === input.serviceClaimKey ? serviceMinor : 0;
+      else if (tableSplit) personService = tableSplit.shares[key] ?? 0;
       else personService = proportional[key] ?? 0;
     }
     serviceAssignedMinor += personService;
@@ -67,7 +83,9 @@ export function splitParticipantTotals(input: {
   }
 
   const itemUnassignedMinor = Math.max(0, Math.round(input.itemTotalMinor) - itemsAssignedMinor);
-  const serviceUnassignedMinor = Math.max(0, serviceMinor - serviceAssignedMinor);
+  const serviceUnassignedMinor = tableSplit
+    ? tableSplit.unassignedPence
+    : Math.max(0, serviceMinor - serviceAssignedMinor);
   return {
     totals,
     itemUnassignedMinor,

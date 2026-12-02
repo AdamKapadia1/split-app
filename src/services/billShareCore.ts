@@ -8,6 +8,7 @@
 import { isHostParticipant, publicHostLabel } from '@/utils/hostAttribution';
 import { mapErrorToUserMessage, readSafeErrorCode } from '@/utils/errorMapper';
 import { logger } from '@/utils/logger';
+import { resolveStoredServiceMode } from '@/utils/tableService';
 
 import type {
   HostClaimState,
@@ -164,7 +165,8 @@ export function parseSharedBill(value: unknown): SharedBill {
       hostConfirmedAt: typeof bill.host_confirmed_at === 'string' ? bill.host_confirmed_at : null,
       viewerIsHost: bill.viewer_is_host === true,
       informationalVatPence: pence(bill.informational_vat_pence),
-      serviceAssignment: serviceAssignment(bill.service_assignment),
+      serviceAssignment: resolveStoredServiceMode(bill.service_assignment, bill.service_party_size),
+      servicePartySize: partySize(bill.service_party_size),
       serviceClaimedBy: typeof bill.service_claimed_by === 'string' ? bill.service_claimed_by : null,
     },
     owner: {
@@ -223,6 +225,7 @@ function parseParticipant(value: unknown): SharedParticipant {
     id: row.id,
     displayName: isHost ? publicHostLabel(displayName) : displayName,
     userId: typeof row.user_id === 'string' ? row.user_id : null,
+    guestSessionId: typeof row.guest_session_id === 'string' && row.guest_session_id.trim() ? row.guest_session_id.trim() : null,
     amountOwedPence: pence(row.amount_owed_pence),
     itemsSubtotalPence: pence(row.items_subtotal_pence),
     serviceChargePence: pence(row.service_charge_pence),
@@ -259,9 +262,10 @@ function parseIsHost(row: Record<string, unknown>, displayName: string): boolean
   });
 }
 
-function serviceAssignment(value: unknown): 'proportional' | 'equal' | 'claim' {
-  if (value === 'equal' || value === 'claim' || value === 'proportional') return value;
-  return 'proportional';
+function partySize(value: unknown): number | null {
+  const numeric = typeof value === 'number' ? value : typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : 0;
+  if (!Number.isInteger(numeric) || numeric < 1 || numeric > 50) return null;
+  return numeric;
 }
 
 function parsePayout(value: unknown): SharePayoutDetails | null {

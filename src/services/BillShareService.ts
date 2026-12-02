@@ -48,6 +48,7 @@ export type SharedParticipant = {
   id: string;
   displayName: string;
   userId: string | null;
+  guestSessionId: string | null;
   amountOwedPence: number;
   itemsSubtotalPence: number;
   serviceChargePence: number;
@@ -83,7 +84,9 @@ export type SharedBill = {
     totalPence: number;
     isReconciled: boolean;
     informationalVatPence: number;
-    serviceAssignment: 'proportional' | 'equal' | 'claim';
+    serviceAssignment: 'proportional' | 'equal' | 'claim' | 'table';
+    /** Set when service is split 1 of N. Null on a Build 14 payload. */
+    servicePartySize: number | null;
     serviceClaimedBy: string | null;
     createdAt: string;
     hostConfirmedAt: string | null;
@@ -102,7 +105,7 @@ export type BillShareStatus = {
   shareEnabled: boolean;
 };
 
-export type SharedBillAction = 'toggle_item_claim' | 'set_paid_status' | 'set_service_claim';
+export type SharedBillAction = 'toggle_item_claim' | 'set_paid_status' | 'set_service_claim' | 'set_service_table';
 
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{20,}$/;
 

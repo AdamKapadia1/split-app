@@ -7,7 +7,7 @@ export type TaxRegime = 'VAT_INCLUSIVE' | 'TAX_EXCLUSIVE' | 'UNBALANCED';
 
 export type DateConfidence = 'FULL' | 'PARTIAL_OCCLUDED';
 
-export type ServiceAssignment = 'proportional' | 'equal' | 'claim';
+export type ServiceAssignment = 'proportional' | 'equal' | 'claim' | 'table';
 
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 const SIZE_UNIT = /^(oz|ml|cl|fl|g|kg|cm|mm|inch|inches)\b/i;
