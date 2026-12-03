@@ -38,10 +38,10 @@ import {
   whoAreYouPrompt,
 } from '@/utils/hostAttribution';
 import { formatPence } from '@/utils/money';
-import { computeSplitLedger } from '@/utils/settlements';
+import { settlementDisplayPence, sharedConfirmClaimWrites, sharedHostConfirmShare } from '@/utils/receiptViewModel';
 import { beginLocalMutation, captureEpoch, createSyncGate, finishLocalMutation, mayApplyRemoteSnapshot } from '@/utils/splitSync';
 import { allocateUnitMinor } from '@/utils/receiptLedger';
-import { fractionTwelfths, TWELFTHS_PER_UNIT, unitsLeftLabel } from '@/utils/guestShareLedger';
+import { effectiveClaimTwelfths, fractionTwelfths, TWELFTHS_PER_UNIT, unitsLeftLabel } from '@/utils/guestShareLedger';
 import { retainLedgerSummary, summaryFromSharedBill, vatCaption, type CanonicalLedgerSummary } from '@/utils/canonicalLedger';
 import { itemControlModel, nextExpandedSplitItem, serviceControlModel } from '@/utils/compactSplitControls';
 import {
@@ -269,13 +269,27 @@ export default function SharedSplitScreen() {
   async function confirmHostItems() {
     if (!bill || !bill.bill.viewerIsHost || confirming) return;
     const ids = hostDraft ?? hostItemIds(bill);
+    const writes = sharedConfirmClaimWrites({
+      viewerIsHost: true,
+      currentUserId: bill.participants.find((entry) => entry.isHost)?.userId ?? null,
+      selectedItemIds: ids,
+      items: bill.items.map((item) => ({
+        id: item.id,
+        quantity: item.quantity,
+        claimedBy: item.claimedBy.map((entry) => ({
+          userId: entry.userId,
+          isHost: entry.isHost,
+          claimedTwelfths: entry.claimedTwelfths,
+        })),
+      })),
+    });
     const release = tryAcquireLocks([busy]);
     if (!release) return;
     beginLocalMutation(syncGate.current);
     setConfirming(true);
     setNotice(null);
     try {
-      const state = await billShareService.confirmHostItems(bill.bill.id, ids);
+      const state = await billShareService.confirmHostItems(bill.bill.id, writes.map((row) => row.itemId));
       if (!state) {
         setPhase('invalid');
         return;
@@ -434,18 +448,6 @@ export default function SharedSplitScreen() {
   const selectedHostItems = hostDraft ?? serverHostItems;
   const hostDirty = hostDraft !== null && !sameIds(hostDraft, serverHostItems);
   const hostConfirmed = Boolean(bill?.bill.hostConfirmedAt);
-  const splitLedger = bill ? computeSplitLedger({
-    receiptTotalPence: bill.bill.totalPence,
-    items: bill.items.map((item) => ({ id: item.id, pricePence: item.lineTotalPence })),
-    claims: bill.items.flatMap((item) => item.claimedBy.map((entry) => ({ itemId: item.id, participantId: entry.id }))),
-    participants: bill.participants.map((entry) => ({
-      id: entry.id,
-      isHost: entry.isHost,
-      paid: entry.isPaid && !entry.isHost,
-    })),
-    hostConfirmed,
-    hostPreviewItemIds: bill.bill.viewerIsHost && person?.isHost ? selectedHostItems : undefined,
-  }) : null;
   const localSummary = bill ? summaryFromSharedBill({
     totalPence: bill.bill.totalPence,
     servicePence: bill.bill.serviceChargePence,
@@ -501,9 +503,41 @@ export default function SharedSplitScreen() {
     selectedCount: selectedHostItems.length,
     dirty: hostDirty,
   });
-  const hostActionAmount = splitLedger
-    ? (hostMode === 'update' ? splitLedger.hostPendingPreviewPence : splitLedger.hostConfirmedPence)
-    : 0;
+  const hostServiceMode = bill && (bill.bill.serviceAssignment === 'equal' || bill.bill.serviceAssignment === 'table')
+    ? 'equal'
+    : 'proportional';
+  const hostShare = bill ? sharedHostConfirmShare({
+    ledgerSummary: summary,
+    viewerIsHost: bill.bill.viewerIsHost,
+    currentUserId: bill.participants.find((entry) => entry.isHost)?.userId ?? null,
+    serviceSplitMode: hostServiceMode,
+    servicePence: bill.bill.serviceChargePence,
+    discountPence: 0,
+    claimablePence: bill.items.reduce((sum, item) => sum + item.lineTotalPence, 0),
+    equalPartySize: hostServiceMode === 'equal'
+      ? (bill.bill.servicePartySize ?? Math.max(bill.participants.length, 1))
+      : null,
+    selectedItemIds: selectedHostItems,
+    items: bill.items.map((item) => ({
+      id: item.id,
+      quantity: item.quantity,
+      lineTotalPence: item.lineTotalPence,
+      claimedBy: item.claimedBy.map((entry) => ({
+        userId: entry.userId,
+        isHost: entry.isHost,
+        claimedTwelfths: entry.claimedTwelfths,
+      })),
+    })),
+  }) : null;
+  const hostActionAmount = hostShare?.totalPence ?? 0;
+  const hostSettledPence = person
+    ? (settlementDisplayPence({
+      summary,
+      participantId: person.id,
+      userId: person.userId,
+      isHost: person.isHost,
+    }) || hostActionAmount)
+    : hostActionAmount;
   const hostActionLabel = hostConfirmActionLabel(formatPence(hostActionAmount), hostMode);
   const rails = person && bill
     ? resolveUkPaymentRails({
@@ -658,7 +692,7 @@ export default function SharedSplitScreen() {
             <View style={styles.list}>
               {bill.items.map((item) => {
                 const mine = item.claimedBy.find((entry) => entry.id === participantId);
-                const mineTwelfths = mine ? (mine.claimedTwelfths ?? item.quantity * TWELFTHS_PER_UNIT) : 0;
+                const mineTwelfths = mine ? effectiveClaimTwelfths(mine.claimedTwelfths) : 0;
                 const mineUnits = Math.floor(mineTwelfths / TWELFTHS_PER_UNIT);
                 const units = allocateUnitMinor(item.lineTotalPence, item.quantity);
                 const each = units[0] ?? 0;
@@ -668,7 +702,7 @@ export default function SharedSplitScreen() {
                   quantity: item.quantity,
                   expanded: expandedSplitItemId === item.id,
                 });
-                const takenTwelfths = item.claimedBy.reduce((sum, entry) => sum + (entry.claimedTwelfths ?? item.quantity * TWELFTHS_PER_UNIT), 0);
+                const takenTwelfths = item.claimedBy.reduce((sum, entry) => sum + effectiveClaimTwelfths(entry.claimedTwelfths), 0);
                 const remainingTwelfths = Math.max(0, item.quantity * TWELFTHS_PER_UNIT - takenTwelfths);
                 return (
                   <Pressable
@@ -799,8 +833,8 @@ export default function SharedSplitScreen() {
                   {person.isHost ? (
                     hostMode === 'settled' ? (
                       <View style={styles.paidCard}>
-                        <Text style={styles.paidTitle}>{hostDeductedShareCopy(formatPence(splitLedger?.hostConfirmedPence ?? person.amountOwedPence)).title}</Text>
-                        <Text style={styles.meta}>{hostDeductedShareCopy(formatPence(splitLedger?.hostConfirmedPence ?? person.amountOwedPence)).subtitle}</Text>
+                        <Text style={styles.paidTitle}>{hostDeductedShareCopy(formatPence(hostSettledPence)).title}</Text>
+                        <Text style={styles.meta}>{hostDeductedShareCopy(formatPence(hostSettledPence)).subtitle}</Text>
                       </View>
                     ) : bill.bill.viewerIsHost ? (
                       <Pressable

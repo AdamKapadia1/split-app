@@ -378,6 +378,169 @@ function proportionalPotShare(pot: number, claimablePence: number, claimedPence:
   });
 }
 
+export type ConfirmClaimWrite = {
+  itemId: string;
+  claimedTicks: number;
+  totalTicks: number;
+};
+
+/**
+ * Confirm payload. An existing partial hold is kept tick for tick.
+ * A new selection on a multi-unit line is one unit, never the whole line.
+ */
+export function confirmClaimWrites(items: readonly {
+  itemId: string;
+  quantity: number;
+  totalTicks: number;
+  existingTicks: number;
+  selected: boolean;
+}[]): ConfirmClaimWrite[] {
+  const writes: ConfirmClaimWrite[] = [];
+  for (const item of items) {
+    const total = Math.max(1, Math.trunc(item.totalTicks));
+    const quantity = Math.max(1, Math.trunc(item.quantity) || 1);
+    if (!item.selected) continue;
+    const existing = Math.max(0, Math.min(total, Math.trunc(item.existingTicks)));
+    const ticks = existing > 0
+      ? existing
+      : (quantity <= 1 ? total : Math.min(total, TICKS_PER_UNIT));
+    if (ticks <= 0) continue;
+    writes.push({
+      itemId: item.itemId,
+      claimedTicks: Math.min(total, ticks),
+      totalTicks: total,
+    });
+  }
+  return writes;
+}
+
+/**
+ * Ticks the host already holds.
+ * An explicit twelfth wins. Otherwise a sole host claim keeps `item.claimed_ticks`,
+ * so 2 of 2 stays 2 of 2 and 1 of 3 stays 1 of 3.
+ */
+export function hostExistingClaimTicks(input: {
+  quantity: number;
+  totalTicks: number;
+  itemClaimedTicks: number;
+  viewerId: string | null;
+  sharedClaims: readonly { userId: string | null; isHost: boolean; claimedTwelfths: number | null }[];
+}): number {
+  const total = Math.max(1, Math.trunc(input.totalTicks));
+  const fromShare = viewerClaimedTicks({
+    quantity: input.quantity,
+    totalTicks: total,
+    itemClaimedTicks: input.itemClaimedTicks,
+    viewerId: input.viewerId,
+    viewerIsHost: true,
+    claimantIds: [],
+    sharedClaims: input.sharedClaims,
+    selected: false,
+  });
+  const mine = input.sharedClaims.filter((person) => (
+    person.isHost || (input.viewerId != null && person.userId === input.viewerId)
+  ));
+  if (mine.some((person) => person.claimedTwelfths != null)) return fromShare;
+  const onlyHost = input.sharedClaims.length === 0 || (
+    input.sharedClaims.length === 1
+    && (input.sharedClaims[0].isHost || input.sharedClaims[0].userId === input.viewerId)
+  );
+  if (onlyHost && input.itemClaimedTicks > 0) {
+    return Math.min(total, Math.max(0, Math.trunc(input.itemClaimedTicks)));
+  }
+  return fromShare;
+}
+
+/** SETTLEMENTS pence. The ledger total wins; a full-line share row is never used. */
+export function settlementDisplayPence(input: {
+  summary: CanonicalLedgerSummary | null;
+  participantId: string;
+  userId?: string | null;
+  isHost?: boolean;
+}): number {
+  const people = input.summary?.participants ?? [];
+  const byIdentity = people.find((entry) => (
+    entry.id === input.participantId
+    || (input.userId != null && (entry.userId === input.userId || entry.id === input.userId))
+  ));
+  if (byIdentity) return byIdentity.totalPence;
+  if (input.isHost) return people.find((entry) => entry.isHost)?.totalPence ?? 0;
+  return 0;
+}
+
+/** Selected rows only. Existing ticks on those rows are copied; nothing else is expanded. */
+export function sharedConfirmClaimWrites(input: {
+  viewerIsHost: boolean;
+  currentUserId: string | null;
+  selectedItemIds: readonly string[];
+  items: readonly {
+    id: string;
+    quantity: number;
+    claimedBy: readonly { userId: string | null; isHost: boolean; claimedTwelfths: number | null }[];
+  }[];
+}): ConfirmClaimWrite[] {
+  return confirmClaimWrites(input.items.map((item) => {
+    const quantity = Math.max(1, Math.trunc(item.quantity) || 1);
+    const totalTicks = quantity * TICKS_PER_UNIT;
+    return {
+      itemId: item.id,
+      quantity,
+      totalTicks,
+      existingTicks: viewerClaimedTicks({
+        quantity,
+        totalTicks,
+        itemClaimedTicks: 0,
+        viewerId: input.currentUserId,
+        viewerIsHost: input.viewerIsHost,
+        claimantIds: [],
+        sharedClaims: item.claimedBy,
+        selected: false,
+      }),
+      selected: input.selectedItemIds.includes(item.id),
+    };
+  }));
+}
+
+/** Host confirm amount for the web split, using the same ledger-or-tick rule as Receipt Detail. */
+export function sharedHostConfirmShare(input: {
+  ledgerSummary: CanonicalLedgerSummary | null;
+  viewerIsHost: boolean;
+  currentUserId: string | null;
+  serviceSplitMode: 'equal' | 'proportional';
+  servicePence: number;
+  discountPence: number;
+  claimablePence: number;
+  equalPartySize: number | null;
+  selectedItemIds: readonly string[];
+  items: readonly {
+    id: string;
+    quantity: number;
+    lineTotalPence: number;
+    claimedBy: readonly { userId: string | null; isHost: boolean; claimedTwelfths: number | null }[];
+  }[];
+}): ReceiptConfirmShare {
+  const writes = sharedConfirmClaimWrites(input);
+  const ticksById = new Map(writes.map((row) => [row.itemId, row.claimedTicks]));
+  return resolveReceiptConfirmShare({
+    ledgerSummary: input.ledgerSummary,
+    currentUserId: input.currentUserId,
+    viewerIsHost: input.viewerIsHost,
+    serviceSplitMode: input.serviceSplitMode,
+    servicePence: input.servicePence,
+    discountPence: input.discountPence,
+    claimablePence: input.claimablePence,
+    equalPartySize: input.equalPartySize,
+    items: input.items.map((item) => {
+      const quantity = Math.max(1, Math.trunc(item.quantity) || 1);
+      return {
+        lineTotalPence: item.lineTotalPence,
+        totalTicks: quantity * TICKS_PER_UNIT,
+        claimedTicks: ticksById.get(item.id) ?? 0,
+      };
+    }),
+  });
+}
+
 function openPrimary(shareLinkShared: boolean): FooterButton {
   if (shareLinkShared) return { id: 'assign', label: 'Assign Items', role: 'primary' };
   return { id: 'share', label: 'Share Split Link', role: 'primary' };

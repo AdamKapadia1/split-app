@@ -16,9 +16,9 @@ import { claimScreenMessage, createClaimIdempotencyKey } from '@/utils/claimOutc
 import { mapErrorToUserMessage } from '@/utils/errorMapper';
 import { itemControlModel, nextExpandedSplitItem, serviceControlModel } from '@/utils/compactSplitControls';
 import { TICKS_PER_UNIT, ticksForFraction } from '@/utils/ledgerMath';
-import { allocateByItems, extrasMinor, formatPence, toMinorUnits } from '@/utils/money';
+import { formatPence, toMinorUnits } from '@/utils/money';
 import { canSettleBill, type ServiceAssignment } from '@/utils/receiptLedger';
-import { canPersistReceiptSplits, groupSplitSaveRows } from '@/utils/receiptSplitSave';
+import { canPersistReceiptSplits, groupSplitSaveRows, sharesFromCanonicalLedger } from '@/utils/receiptSplitSave';
 import { participantShareLabel } from '@/utils/receiptViewModel';
 import { assignItemsBalanceCopy, canonicalUnassignedPence, footerCanSettle, participantSharePaid, splitFooterCta, splitParticipantTotals } from '@/utils/splitFooter';
 import { itemLinePence, itemSplitMode, itemTotalTicks, remainingCapacityLabel, unitStepperLabel } from '@/utils/splitAssignment';
@@ -100,7 +100,7 @@ export default function SplitScreen() {
   const nameInput = useRef<TextInputInstance>(null);
 
   const refreshServerSummary = useCallback(async () => {
-    if (!receiptId) return;
+    if (!receiptId) return null;
     const requestSeq = summaryRequestSeqRef.current + 1;
     summaryRequestSeqRef.current = requestSeq;
     const summary = await receiptService.fetchLedgerSummary(receiptId);
@@ -110,6 +110,7 @@ export default function SplitScreen() {
       requestSeq,
       summaryRequestSeqRef.current,
     ));
+    return summary;
   }, [receiptId]);
 
   const goBack = useCallback(() => {
@@ -264,7 +265,7 @@ export default function SplitScreen() {
     const summaryPromise = refreshServerSummary();
     const liveClaims = await receiptService.listBillItemClaims(receiptId);
     applyClaims(liveClaims, source);
-    await summaryPromise;
+    const summary = await summaryPromise;
     if (!receipt.group_id || !paidById) return;
     if (!canPersistReceiptSplits({
       callerUserId: me?.userId,
@@ -273,19 +274,25 @@ export default function SplitScreen() {
     })) return;
     const memberIds = people.flatMap((person) => (person.userId ? [person.userId] : []));
     if (memberIds.length === 0) return;
-    const shares = allocateByItems(
-      source.map((item) => ({
-        id: item.id,
-        priceMinor: itemLinePence(item),
-        assignedUserIds: [...new Set(liveClaims.flatMap((claim) => (
-          claim.bill_item_id === item.id && claim.claimant_user_id && !claim.guest_session_id
-            ? [claim.claimant_user_id]
-            : []
-        )))],
-      })),
-      extrasMinor(source.reduce((sum, item) => sum + itemLinePence(item), 0), toMinorUnits(Number(receipt.total_amount || 0))),
-      memberIds,
-    );
+    const shares = summary
+      ? sharesFromCanonicalLedger({ summary, memberIds, claims: liveClaims })
+      : (() => {
+          const fallback = splitParticipantTotals({
+            participantKeys: memberIds,
+            claims: liveClaims.flatMap((claim) => (
+              claim.claimant_user_id && !claim.guest_session_id
+                ? [{ participantKey: claim.claimant_user_id, allocatedPence: claim.allocated_pence }]
+                : []
+            )),
+            itemTotalMinor: 0,
+            serviceMinor: receipt.service_charge_pence ?? toMinorUnits(Number(receipt.service_charge || 0)),
+            serviceMode,
+            serviceClaimKey,
+            servicePartySize: serviceMode === 'equal' || serviceMode === 'table' ? splitWayCount : null,
+            serviceSeats,
+          });
+          return Object.fromEntries(memberIds.map((userId) => [userId, fallback.totals[userId]?.totalMinor ?? 0]));
+        })();
     try {
       await receiptService.saveReceiptSplits(
         receipt.id,

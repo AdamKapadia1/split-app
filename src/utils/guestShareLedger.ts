@@ -5,6 +5,12 @@ import { tableServiceShares, type TableSeat } from '@/utils/tableService';
 /** One unit is 12 twelfths, so 1/2, 1/3, and 1/4 of a unit are 6, 4, and 3. */
 export const TWELFTHS_PER_UNIT = 12;
 
+/** A missing fraction is one unit. It is never `quantity × 12`. */
+export function effectiveClaimTwelfths(claimedTwelfths: number | null): number {
+  if (claimedTwelfths == null) return TWELFTHS_PER_UNIT;
+  return Math.max(0, Math.trunc(claimedTwelfths));
+}
+
 export type GuestServiceMode = 'proportional' | 'equal' | 'claim' | 'table';
 
 export type GuestUnitClaim = {
@@ -52,7 +58,11 @@ export function guestItemAllocation(input: {
   const quantity = Math.max(1, Math.trunc(input.quantity));
   const line = Math.max(0, Math.trunc(input.lineTotalMinor));
   const capacity = quantity * TWELFTHS_PER_UNIT;
-  const claims = dedupeClaims(input.claims);
+  const claims = dedupeClaims(input.claims).map((claim) => (
+    claim.twelfths == null && quantity > 1
+      ? { ...claim, twelfths: TWELFTHS_PER_UNIT }
+      : claim
+  ));
   if (claims.length === 0) {
     return { shares: {}, remainingTwelfths: capacity };
   }

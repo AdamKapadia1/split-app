@@ -42,6 +42,32 @@ export function canPersistReceiptSplits(params: {
   return caller === host || caller === payer;
 }
 
+/**
+ * Group balance written to receipt_splits.
+ * A loaded ledger summary supplies each member's totalPence.
+ * Until it arrives, only tick-weighted allocated_pence is used — never a line total.
+ */
+export function sharesFromCanonicalLedger(input: {
+  summary: { participants: readonly { id: string; userId?: string | null; totalPence: number }[] } | null;
+  memberIds: readonly string[];
+  claims: readonly { claimant_user_id: string | null; guest_session_id: string | null; allocated_pence: number }[];
+}): Record<string, number> {
+  const shares: Record<string, number> = {};
+  for (const userId of input.memberIds) {
+    if (input.summary) {
+      const person = input.summary.participants.find((entry) => entry.userId === userId || entry.id === userId);
+      shares[userId] = person?.totalPence ?? 0;
+      continue;
+    }
+    shares[userId] = input.claims.reduce((sum, claim) => (
+      claim.claimant_user_id === userId && !claim.guest_session_id
+        ? sum + Math.max(0, Math.trunc(claim.allocated_pence))
+        : sum
+    ), 0);
+  }
+  return shares;
+}
+
 /** Post-scan group mirror. Guests stay on bill_item_claims; zero members are omitted. */
 export function groupSplitSaveRows(input: {
   memberIds: readonly string[];
