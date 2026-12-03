@@ -7,7 +7,7 @@ import {
   selectionAdjustmentPreview,
 } from '../receiptViewModel';
 import { reportReceiptServiceFailure } from '../../services/receiptServiceReport';
-import { groupSplitSaveRows } from '../receiptSplitSave';
+import { canPersistReceiptSplits, groupSplitSaveRows } from '../receiptSplitSave';
 import { resetTelemetryForTests, setTelemetrySinkForTests } from '../sentry';
 import { assignItemsBalanceCopy, canonicalUnassignedPence } from '../splitFooter';
 
@@ -231,6 +231,45 @@ it('saves a post-scan group split without zero shares and names the Sentry opera
   const service = fs.readFileSync(`${process.cwd()}/src/services/ReceiptService.ts`, 'utf8');
   assertTrue(service.includes('prepareReceiptSplitRows(splits)'), 'saveReceiptSplits drops zero shares before the RPC');
   assertTrue(service.includes('reportReceiptServiceFailure(method, reported)'), 'logged() reports the method name');
+});
+
+it('lets only the host or current payer rewrite receipt splits', () => {
+  const host = '11111111-1111-4111-8111-111111111111';
+  const payer = '22222222-2222-4222-8222-222222222222';
+  const member = '33333333-3333-4333-8333-333333333333';
+  assertEqual(canPersistReceiptSplits({ callerUserId: host, receiptHostId: host, receiptPaidBy: payer }), true);
+  assertEqual(canPersistReceiptSplits({ callerUserId: payer, receiptHostId: host, receiptPaidBy: payer }), true);
+  assertEqual(canPersistReceiptSplits({ callerUserId: host, receiptHostId: host, receiptPaidBy: null }), true);
+  assertEqual(canPersistReceiptSplits({ callerUserId: member, receiptHostId: host, receiptPaidBy: payer }), false);
+  assertEqual(canPersistReceiptSplits({ callerUserId: member, receiptHostId: host, receiptPaidBy: null }), false);
+  assertEqual(canPersistReceiptSplits({ callerUserId: null, receiptHostId: host, receiptPaidBy: null }), false);
+
+  const screen = fs.readFileSync(`${process.cwd()}/src/app/split.tsx`, 'utf8');
+  const refresh = screen.slice(screen.indexOf('async function refreshClaims'), screen.indexOf('async function claimTicks'));
+  assertTrue(refresh.includes('canPersistReceiptSplits'), 'a member claim does not call the balance RPC');
+  assertTrue(refresh.indexOf('canPersistReceiptSplits') < refresh.indexOf('saveReceiptSplits'), 'the role check runs before the save');
+
+  const migration = fs.readFileSync(`${process.cwd()}/supabase/migrations/20261203160000_lockdown_save_receipt_splits.sql`, 'utf8');
+  assertTrue(migration.includes('CREATE OR REPLACE FUNCTION public.save_receipt_splits('), 'same function name');
+  assertTrue(migration.includes('p_receipt_id uuid'), 'same receipt argument');
+  assertTrue(migration.includes('p_paid_by uuid'), 'same payer argument');
+  assertTrue(migration.includes('p_splits jsonb'), 'same splits argument');
+  assertTrue(migration.includes(') RETURNS void'), 'same return type');
+  assertTrue(migration.includes("RAISE EXCEPTION 'Authentication required'"), 'anonymous callers are rejected');
+  assertTrue(migration.includes("RAISE EXCEPTION 'Receipt not found'"), 'a missing receipt is not a silent write');
+  assertTrue(migration.includes("RAISE EXCEPTION 'Not authorized to access this receipt'"), 'strangers are rejected');
+  assertTrue(migration.includes("RAISE EXCEPTION 'Only the receipt host can change who paid'"), 'members cannot change paid_by');
+  assertTrue(migration.includes("RAISE EXCEPTION 'Invalid payer for receipt'"), 'the host cannot name an outsider as payer');
+  assertTrue(migration.includes('IF NOT v_is_host AND NOT v_is_payer THEN'), 'other members leave the balances alone');
+  assertTrue(migration.indexOf('IF NOT v_is_host AND NOT v_is_payer THEN') < migration.indexOf('DELETE FROM public.receipt_splits'), 'the no-op returns before any delete');
+  assertTrue(migration.includes('public.is_group_member(v_receipt.group_id)'), 'membership uses the one-argument helper');
+  assertTrue(!migration.includes('is_group_member(v_receipt.group_id, v_caller_id)'), 'there is no two-argument membership helper');
+  assertTrue(migration.includes('r.host_id AS user_id'), 'the receipt owner is host_id');
+  assertTrue(migration.includes('IF v_amount <= 0'), 'zero shares are still skipped');
+  assertTrue(!/INSERT\s+INTO\s+public\.bill_item_claims/i.test(migration), 'claims stay untouched');
+  assertTrue(!/CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+public\.get_receipt_ledger_summary/i.test(migration), 'the ledger summary stays untouched');
+  assertTrue(migration.includes('REVOKE ALL ON FUNCTION public.save_receipt_splits(uuid, uuid, jsonb) FROM PUBLIC, anon;'), 'anon cannot execute the save');
+  assertTrue(migration.includes('GRANT EXECUTE ON FUNCTION public.save_receipt_splits(uuid, uuid, jsonb) TO authenticated;'), 'signed-in clients can still call it');
 });
 
 let failed = 0;
