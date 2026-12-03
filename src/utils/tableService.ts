@@ -20,6 +20,25 @@ export type TableServiceSplit = {
   seatShares: number[];
 };
 
+/**
+ * Equal-split subtitle. An exact split is one figure. A remainder shows the
+ * integer penny range, low then high.
+ */
+export function equalServiceEachLabel(totalPence: number, partySize: number): string {
+  const seats = clampPartySize(partySize);
+  const total = nonNegativeInt(totalPence);
+  const low = Math.floor(total / seats);
+  const high = low + (total % seats === 0 ? 0 : 1);
+  const lowLabel = formatMinor(low);
+  if (low === high) return `${lowLabel} ea`;
+  return `${lowLabel}–${formatMinor(high)} ea`;
+}
+
+function formatMinor(pence: number): string {
+  const abs = Math.abs(Math.trunc(pence));
+  return `£${Math.floor(abs / 100)}.${String(abs % 100).padStart(2, '0')}`;
+}
+
 /** One share per seat. Index 0 receives the first leftover penny. */
 export function hamiltonSeatShares(totalPence: number, partySize: number): number[] {
   const seats = clampPartySize(partySize);

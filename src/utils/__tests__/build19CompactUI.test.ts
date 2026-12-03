@@ -1,6 +1,6 @@
-import { itemControlModel, nextExpandedSplitItem, serviceControlModel } from '../compactSplitControls';
+import { readFileSync } from 'fs';
 
-const fs = require('fs') as { readFileSync: (path: string, encoding: 'utf8') => string };
+import { itemControlModel, nextExpandedSplitItem, serviceControlModel } from '../compactSplitControls';
 
 const tests: { name: string; run: () => void }[] = [];
 
@@ -57,8 +57,8 @@ it('never offers a manual service claim and hides a zero service charge', () => 
 });
 
 it('wires the compact rules into the assign screen and the guest link', () => {
-  const split = fs.readFileSync(`${process.cwd()}/src/app/split.tsx`, 'utf8');
-  const web = fs.readFileSync(`${process.cwd()}/src/app/s/[token].tsx`, 'utf8');
+  const split = readFileSync(`${process.cwd()}/src/app/split.tsx`, 'utf8');
+  const web = readFileSync(`${process.cwd()}/src/app/s/[token].tsx`, 'utf8');
   assertTrue(split.includes('itemControlModel'), 'assign rows use the compact control model');
   assertTrue(split.includes('expandedSplitItemId'), 'only one split row expands');
   assertTrue(!split.includes('styles.claimButton'), 'the bulky claim button is gone');

@@ -10,6 +10,8 @@ import { vatIncludedCaption } from '@/utils/receiptLedger';
 
 export type CanonicalParticipant = {
   id: string;
+  userId?: string | null;
+  guestSessionId?: string | null;
   displayName: string;
   isHost: boolean;
   itemsPence: number;
@@ -158,6 +160,8 @@ export function buildCanonicalLedgerSummary(input: {
   discountPence: number;
   informationalVatPence?: number | null;
   serviceSplitMode?: ServiceSplitMode | null;
+  /** 1-of-N party size. Wins over `tableHeadcount` when both are set. */
+  servicePartySize?: number | null;
   tableHeadcount?: number | null;
   explicitSettled?: boolean;
   items: readonly CanonicalItem[];
@@ -200,8 +204,9 @@ export function buildCanonicalLedgerSummary(input: {
     unclaimedItems,
     claimants,
     itemsByPerson,
+    servicePartySize: input.servicePartySize ?? null,
     tableHeadcount: input.tableHeadcount ?? null,
-    participantCount: people.length,
+    participantCount: claimants.length > 0 ? claimants.length : people.length,
   });
   const serviceShares = walkPot(service, weights, mode);
   const discountShares = walkPot(discount, weights, mode);
@@ -209,7 +214,7 @@ export function buildCanonicalLedgerSummary(input: {
   const unallocatedDiscount = discountShares.__unallocated ?? 0;
   const unallocatedAdjustment = unallocatedService - unallocatedDiscount;
   const allocatedAdjustment = net - unallocatedAdjustment;
-  const unclaimedTotal = unclaimedItems + unallocatedAdjustment;
+  const unclaimedTotal = Math.max(0, unclaimedItems + unallocatedAdjustment);
 
   const participants: CanonicalParticipant[] = people.sort(bySeat).map((person) => {
     const itemsPence = itemsByPerson.get(person.id) ?? 0;
@@ -256,7 +261,7 @@ export function buildCanonicalLedgerSummary(input: {
     fullyClaimedItemsCount: fullyClaimedItems.length,
     participants,
     unpaidByGuestsPence: unpaid,
-    owedToHostPence: fullySettled ? 0 : unpaid + unclaimedTotal,
+    owedToHostPence: fullySettled ? 0 : Math.max(0, unpaid + unclaimedTotal),
     isFullyClaimed: unclaimedTotal === 0,
     isFullySettled: fullySettled,
   };
@@ -324,7 +329,7 @@ export function summaryFromSharedBill(input: {
     discountPence: 0,
     informationalVatPence: input.informationalVatPence,
     serviceSplitMode: equal ? 'equal' : 'proportional',
-    tableHeadcount: input.servicePartySize ?? null,
+    servicePartySize: input.servicePartySize ?? null,
     explicitSettled: input.explicitSettled,
     items,
     participants: people,
@@ -343,6 +348,8 @@ export function parseLedgerSummary(value: unknown): CanonicalLedgerSummary | nul
       if (typeof person.id !== 'string') return [];
       return [{
         id: person.id,
+        userId: typeof person.user_id === 'string' ? person.user_id : null,
+        guestSessionId: typeof person.guest_session_id === 'string' ? person.guest_session_id : null,
         displayName: typeof person.display_name === 'string' ? person.display_name : 'Guest',
         isHost: person.is_host === true,
         itemsPence: intField(person.items_pence),
@@ -385,16 +392,15 @@ function adjustmentWeights(input: {
   unclaimedItems: number;
   claimants: readonly CanonicalPerson[];
   itemsByPerson: ReadonlyMap<string, number>;
+  servicePartySize: number | null;
   tableHeadcount: number | null;
   participantCount: number;
 }): { id: string; weight: number }[] {
   if (input.mode === 'equal') {
-    const headcount = Math.max(
-      1,
-      input.tableHeadcount != null && input.tableHeadcount >= 1
-        ? Math.trunc(input.tableHeadcount)
-        : Math.max(input.participantCount, input.claimants.length, 1),
-    );
+    const party = positiveHeadcount(input.servicePartySize);
+    const table = positiveHeadcount(input.tableHeadcount);
+    const active = Math.max(1, input.participantCount);
+    const headcount = party ?? table ?? active;
     const seated = input.claimants.slice(0, headcount);
     const weights = seated.map((person) => ({ id: person.id, weight: 1 }));
     const open = Math.max(0, headcount - seated.length);
@@ -481,11 +487,32 @@ function dedupePeople(participants: readonly CanonicalPerson[], claims: readonly
   return [...byId.values()];
 }
 
-function bySeat(left: { id: string; isHost: boolean }, right: { id: string; isHost: boolean }): number {
+/** Host first, then lower(display name), then id. Same order as the SQL summary. */
+export function compareLedgerSeats(left: { id: string; isHost: boolean; displayName: string }, right: { id: string; isHost: boolean; displayName: string }): number {
   if (left.isHost !== right.isHost) return left.isHost ? -1 : 1;
+  const name = left.displayName.trim().toLowerCase();
+  const other = right.displayName.trim().toLowerCase();
+  if (name < other) return -1;
+  if (name > other) return 1;
   if (left.id < right.id) return -1;
   if (left.id > right.id) return 1;
   return 0;
+}
+
+function bySeat(left: CanonicalPerson, right: CanonicalPerson): number {
+  return compareLedgerSeats(left, right);
+}
+
+function positiveHeadcount(value: number | null | undefined): number | null {
+  if (value == null || !Number.isFinite(value)) return null;
+  const seats = Math.trunc(value);
+  if (seats < 1) return null;
+  return seats;
+}
+
+/** A failed refresh must not wipe the last good server summary. */
+export function retainLedgerSummary<T>(previous: T | null, next: T | null): T | null {
+  return next ?? previous;
 }
 
 function nonNegative(value: number): number {

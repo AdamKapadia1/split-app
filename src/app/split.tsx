@@ -22,7 +22,8 @@ import { participantShareLabel } from '@/utils/receiptViewModel';
 import { footerCanSettle, participantSharePaid, splitFooterCta, splitParticipantTotals } from '@/utils/splitFooter';
 import { itemLinePence, itemSplitMode, itemTotalTicks, remainingCapacityLabel, unitStepperLabel } from '@/utils/splitAssignment';
 import { claimGuestsFromClaims, mergeSplitRoster, serviceSeatFor, type ShareSeat, type SplitPerson } from '@/utils/splitRoster';
-import { initialServiceSelection, tablePartySizeOnSelect } from '@/utils/tableService';
+import { equalServiceEachLabel, initialServiceSelection, tablePartySizeOnSelect } from '@/utils/tableService';
+import { retainLedgerSummary, type CanonicalLedgerSummary } from '@/utils/canonicalLedger';
 
 const COLORS = [theme.colors.accent, '#C084FC', '#22D3EE', theme.colors.positive, '#F472B6', theme.colors.warning];
 
@@ -80,6 +81,7 @@ export default function SplitScreen() {
   const [notice, setNotice] = useState<string | null>(null);
   const [pendingItemId, setPendingItemId] = useState<string | null>(null);
   const [expandedSplitItemId, setExpandedSplitItemId] = useState<string | null>(null);
+  const [serverSummary, setServerSummary] = useState<CanonicalLedgerSummary | null>(null);
   const [adding, setAdding] = useState(false);
   const [draftName, setDraftName] = useState('');
   const [footerHeight, setFooterHeight] = useState(240);
@@ -154,6 +156,8 @@ export default function SplitScreen() {
       }
       const share = await billShareService.getShareStatus(receiptId).catch(() => null);
       setShareToken(share?.shareEnabled ? share.shareToken : null);
+      const summary = await receiptService.fetchLedgerSummary(receiptId);
+      setServerSummary((previous) => retainLedgerSummary(previous, summary));
       setSelectedKey((current) => current ?? meResult?.userId ?? null);
     } catch {
       setNotice('Could not load this bill.');
@@ -394,20 +398,24 @@ export default function SplitScreen() {
   const printedMinor = bill.grand_total_pence ?? toMinorUnits(Number(bill.total_amount || 0));
 
   function saveService(next: ServiceAssignment, party: number | null, claimKey: string | null) {
+    const equalSplit = next === 'table' || next === 'equal';
+    const syncedParty = equalSplit ? party : null;
+    const syncedHeadcount = equalSplit && party != null ? party : bill.table_headcount ?? null;
     setServiceMode(next);
-    setServicePartySize(next === 'table' ? party : null);
+    setServicePartySize(syncedParty);
     setServiceClaimKey(next === 'claim' ? claimKey : null);
     void receiptService.updateSplitSettings(bill.id, {
-      tableHeadcount: bill.table_headcount ?? null,
+      tableHeadcount: syncedHeadcount,
       serviceSplitMode: next,
-      servicePartySize: next === 'table' ? party : null,
+      servicePartySize: syncedParty,
       serviceClaimKey: next === 'claim' ? claimKey : null,
     }).then(() => {
       setReceipt((current) => current ? {
         ...current,
+        table_headcount: syncedHeadcount,
         service_assignment: next === 'table' ? 'equal' : next,
         service_split_mode: next === 'table' || next === 'equal' ? 'equal' : 'proportional',
-        service_party_size: next === 'table' ? party : null,
+        service_party_size: syncedParty,
         service_claim_key: next === 'claim' ? claimKey : null,
       } : current);
     }).catch(() => setNotice('Could not save the service split.'));
@@ -425,10 +433,10 @@ export default function SplitScreen() {
   const serviceIsEqual = serviceMode === 'equal' || serviceMode === 'table';
   const serviceControls = serviceControlModel(serviceMinor, serviceIsEqual ? 'equal' : 'proportional');
   const selectedShare = selected ? ledger.totals[selected.key] : null;
-  const selectedItemsMinor = selectedShare?.itemsMinor ?? 0;
-  const selectedServiceMinor = selectedShare?.serviceMinor ?? 0;
-  const selectedTotal = selectedShare?.totalMinor ?? 0;
-  const unassignedMinor = ledger.unassignedMinor;
+  const selectedItemsMinor = summaryAmount(serverSummary, selected, 'items') ?? selectedShare?.itemsMinor ?? 0;
+  const selectedServiceMinor = summaryAmount(serverSummary, selected, 'service') ?? selectedShare?.serviceMinor ?? 0;
+  const selectedTotal = summaryAmount(serverSummary, selected, 'total') ?? selectedShare?.totalMinor ?? 0;
+  const unassignedMinor = serverSummary?.unclaimedTotalPence ?? ledger.unassignedMinor;
   const totalLabel = moneyLabel(Number(receipt.total_amount || 0), receipt.currency_code || 'GBP');
   const shareLabel = selected ? participantShareLabel({ isCurrentUser: selected.isYou, name: selected.fullName }) : 'YOUR SHARE';
   const isGroup = Boolean(receipt.group_id);
@@ -542,7 +550,7 @@ export default function SplitScreen() {
       <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.peopleScroll} contentContainerStyle={styles.peopleRow}>
         {people.map((person) => {
           const active = person.key === selected?.key;
-          const personTotal = ledger.totals[person.key]?.totalMinor ?? 0;
+          const personTotal = summaryAmount(serverSummary, person, 'total') ?? ledger.totals[person.key]?.totalMinor ?? 0;
           const personMarked = personTotal > 0 && markedShareTotal(paidAtTotal, claims, person.key, personTotal) === personTotal;
           return (
             <Pressable
@@ -609,7 +617,7 @@ export default function SplitScreen() {
                 <Text style={styles.itemName}>Service charge</Text>
                 <Text style={styles.serviceSubtitle}>
                   {serviceControls.subtitle === 'Equal'
-                    ? `Split ${displayedParty} ways · ${formatPence(equalSharePence(serviceMinor, displayedParty))} ea`
+                    ? `Split ${displayedParty} ways · ${equalServiceEachLabel(serviceMinor, displayedParty)}`
                     : 'Proportional'}
                 </Text>
               </View>
@@ -931,9 +939,22 @@ function initials(name: string): string {
   return `${parts[0][0] ?? ''}${parts[1][0] ?? ''}`.toUpperCase();
 }
 
-function equalSharePence(total: number, seats: number): number {
-  const count = Math.max(1, Math.trunc(seats));
-  return Math.floor(Math.max(0, Math.trunc(total)) / count);
+function summaryAmount(
+  summary: CanonicalLedgerSummary | null,
+  person: Participant | null,
+  field: 'items' | 'service' | 'total',
+): number | null {
+  if (!summary || !person) return null;
+  const match = summary.participants.find((entry) => (
+    entry.id === person.shareParticipantId
+    || entry.id === person.key
+    || (person.userId != null && entry.userId === person.userId)
+    || (person.guestSessionId != null && entry.guestSessionId === person.guestSessionId)
+  ));
+  if (!match) return null;
+  if (field === 'items') return match.itemsPence;
+  if (field === 'service') return match.servicePence - match.discountPence;
+  return match.totalPence;
 }
 
 const styles = StyleSheet.create({

@@ -6,6 +6,8 @@
 
 export const SCAN_PHOTO_MAX_WIDTH = 1600;
 export const SCAN_PHOTO_JPEG_QUALITY = 0.85;
+/** Checking totals does not wait longer than this for the archival upload. */
+export const SCAN_UPLOAD_GRACE_MS = 2_500;
 
 export const SCAN_STAGE_LABEL = {
   preparing: 'Preparing photo…',
@@ -65,6 +67,7 @@ export async function runAgileScan<T>(input: {
   save: (parsed: T) => Promise<void>;
   reconcileMs?: () => number;
   now?: () => number;
+  uploadGraceMs?: number;
   onStage?: (stage: ScanStage) => void;
   log?: (metrics: ScanMetrics) => void;
 }): Promise<T> {
@@ -91,7 +94,11 @@ export async function runAgileScan<T>(input: {
   const saveStarted = now();
   await input.save(parsed);
   const dbSaveMs = Math.max(0, now() - saveStarted);
-  await uploadPromise;
+  await Promise.race([
+    uploadPromise,
+    delay(input.uploadGraceMs ?? SCAN_UPLOAD_GRACE_MS),
+  ]);
+  void uploadPromise;
 
   input.log?.({
     prepare_ms: prepareMs,
@@ -102,6 +109,12 @@ export async function runAgileScan<T>(input: {
     payload_kb: prepared.payloadKb,
   });
   return parsed;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, Math.max(0, ms));
+  });
 }
 
 export function logScanMetrics(metrics: ScanMetrics): void {

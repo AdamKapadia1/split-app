@@ -42,7 +42,7 @@ import { computeSplitLedger } from '@/utils/settlements';
 import { beginLocalMutation, captureEpoch, createSyncGate, finishLocalMutation, mayApplyRemoteSnapshot } from '@/utils/splitSync';
 import { allocateUnitMinor } from '@/utils/receiptLedger';
 import { fractionTwelfths, TWELFTHS_PER_UNIT, unitsLeftLabel } from '@/utils/guestShareLedger';
-import { summaryFromSharedBill, vatCaption, type CanonicalLedgerSummary } from '@/utils/canonicalLedger';
+import { retainLedgerSummary, summaryFromSharedBill, vatCaption, type CanonicalLedgerSummary } from '@/utils/canonicalLedger';
 import { itemControlModel, nextExpandedSplitItem, serviceControlModel } from '@/utils/compactSplitControls';
 import {
   confirmationFailure,
@@ -490,7 +490,7 @@ export default function SharedSplitScreen() {
     if (!receiptId || !usableToken) return;
     let cancelled = false;
     void receiptService.fetchLedgerSummary(receiptId, token).then((next) => {
-      if (!cancelled) setRemoteSummary(next);
+      if (!cancelled) setRemoteSummary((previous) => retainLedgerSummary(previous, next));
     });
     return () => {
       cancelled = true;
