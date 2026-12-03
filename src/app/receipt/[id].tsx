@@ -42,11 +42,15 @@ import { parseGBPToPence, penceToPounds } from '@/utils/manualBill';
 import { receiptDiscrepancy } from '@/utils/receiptReconciliation';
 import {
   breakdownCaption,
+  claimedSlicePence,
+  confirmClaimWrites,
   getBreakdownRows,
+  hostExistingClaimTicks,
   getReceiptFooterState,
   getReceiptStatusPill,
   heroRemainingLabel,
   resolveReceiptConfirmShare,
+  settlementDisplayPence,
   viewerClaimedTicks,
 } from '@/utils/receiptViewModel';
 import { createTapId } from '@/utils/notifications';
@@ -438,11 +442,33 @@ export default function ReceiptLedgerScreen() {
   const confirmHostItems = useCallback(async () => {
     if (!receiptData || confirming) return;
     if (session?.user.id !== receiptData.receipt.host_id) return;
-      const ids = [...selectedItemRef.current];
+    const viewerId = session?.user.id ?? null;
+    const writes = confirmClaimWrites((receiptData.items ?? []).map((item) => {
+      const totalTicks = itemTotalTicks(item);
+      const quantity = Math.max(1, Number(item.quantity) || 1);
+      const shared = sharedOverlay?.items.find((row) => row.id === item.id);
+      return {
+        itemId: item.id,
+        quantity,
+        totalTicks,
+        existingTicks: hostExistingClaimTicks({
+          quantity,
+          totalTicks,
+          itemClaimedTicks: item.claimed_ticks ?? 0,
+          viewerId,
+          sharedClaims: (shared?.claimedBy ?? []).map((person) => ({
+            userId: person.userId,
+            isHost: person.isHost,
+            claimedTwelfths: person.claimedTwelfths,
+          })),
+        }),
+        selected: selectedItemRef.current.has(item.id),
+      };
+    }));
     beginLocalMutation(syncGate.current);
     setConfirming(true);
     try {
-      const state = await billShareService.confirmHostItems(receiptData.receipt.id, ids);
+      const state = await billShareService.confirmHostItems(receiptData.receipt.id, writes.map((row) => row.itemId));
       if (!state) return;
       const next = new Set(state.claimedItemIds);
       selectedItemRef.current = next;
@@ -465,7 +491,7 @@ export default function ReceiptLedgerScreen() {
       finishLocalMutation(syncGate.current);
       setConfirming(false);
     }
-  }, [confirming, receiptData, session?.user.id]);
+  }, [confirming, receiptData, session?.user.id, sharedOverlay]);
 
   const closeViewer = useCallback(() => {
     viewerGeneration.current += 1;
@@ -871,14 +897,12 @@ export default function ReceiptLedgerScreen() {
   function askMarkSettled() {
     if (togglingSettled) return;
     const printedMinor = receipt.grand_total_pence ?? receiptTotalMinor;
-    const claimedMinor = items.reduce((sum, item) => {
-      const line = item.line_total_pence ?? lineMinor(item);
-      const taken = (claims[item.id] ?? []).length > 0 || selectedItemIds.has(item.id);
-      return taken ? sum + line : sum;
-    }, 0);
-    const participantRows = liveParticipants.map((person) => ({
-      owedMinor: person.amountOwedPence,
-      paidMinor: person.isHost || person.isPaid ? person.amountOwedPence : 0,
+    const claimedMinor = items.reduce((sum, item) => (
+      sum + claimedSlicePence(item.line_total_pence ?? lineMinor(item), itemTotalTicks(item), item.claimed_ticks ?? 0)
+    ), 0);
+    const participantRows = summary.participants.map((person) => ({
+      owedMinor: person.totalPence,
+      paidMinor: person.paidPence,
     }));
     const assignedMinor = participantRows.length > 0
       ? participantRows.reduce((sum, person) => sum + person.owedMinor, 0)
@@ -1186,7 +1210,12 @@ export default function ReceiptLedgerScreen() {
             <Text style={styles.sectionHeading}>Settlements</Text>
             <View style={styles.ledgerCard}>
               {liveParticipants.map((person, index) => {
-                const owed = person.amountOwedPence;
+                const owed = settlementDisplayPence({
+                  summary,
+                  participantId: person.id,
+                  userId: person.userId,
+                  isHost: person.isHost,
+                });
                 const creditorId = paidById ?? receipt.host_id;
                 const showNudge = viewerIsHost
                   && !person.isHost
@@ -1235,9 +1264,7 @@ export default function ReceiptLedgerScreen() {
             </View>
           ))}
           <Text style={styles.breakdownCaption}>{breakdownCaption(reconciliationStatus)}</Text>
-          {vatLine ? <Text style={styles.vatCaption}>{vatLine}</Text> : (
-            <Text style={styles.breakdownCaption}>UK VAT-inclusive</Text>
-          )}
+          {vatLine ? <Text style={styles.vatCaption}>{vatLine}</Text> : null}
         </View>
       </ScrollView>
 

@@ -447,7 +447,8 @@ function ticksForSharedItem(
   claimedBy: readonly { id: string; claimedTwelfths: number | null }[],
 ): { id: string; ticks: number }[] {
   if (claimedBy.length === 0 || totalTicks <= 0) return [];
-  if (claimedBy.every((row) => row.claimedTwelfths == null)) {
+  // A missing fraction on a multi-unit line is one unit, never the whole line.
+  if (claimedBy.every((row) => row.claimedTwelfths == null) && totalTicks <= TICKS_PER_UNIT) {
     const base = Math.floor(totalTicks / claimedBy.length);
     let extra = totalTicks - base * claimedBy.length;
     return claimedBy.map((row) => {
@@ -459,8 +460,9 @@ function ticksForSharedItem(
   let left = totalTicks;
   const rows: { id: string; ticks: number }[] = [];
   for (const row of claimedBy) {
+    const oneUnit = Math.min(TICKS_PER_UNIT, left);
     const wanted = row.claimedTwelfths == null
-      ? left
+      ? (totalTicks > TICKS_PER_UNIT ? oneUnit : left)
       : Math.trunc((Math.max(0, row.claimedTwelfths) * TICKS_PER_UNIT) / 12);
     const ticks = Math.max(0, Math.min(left, wanted));
     left -= ticks;
