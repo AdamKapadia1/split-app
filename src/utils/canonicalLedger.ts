@@ -515,6 +515,17 @@ export function retainLedgerSummary<T>(previous: T | null, next: T | null): T | 
   return next ?? previous;
 }
 
+/** Ignore a summary that lost the race with a newer tap, and keep the last good one if the fetch failed. */
+export function takeFreshLedgerSummary<T>(
+  previous: T | null,
+  next: T | null,
+  requestSeq: number,
+  latestSeq: number,
+): T | null {
+  if (requestSeq !== latestSeq) return previous;
+  return retainLedgerSummary(previous, next);
+}
+
 function nonNegative(value: number): number {
   const integer = Math.trunc(Number(value));
   if (!Number.isFinite(integer) || integer < 0) return 0;

@@ -958,13 +958,13 @@ BEGIN
       ), 0),
       1
     ));
-    SELECT COALESCE(jsonb_agg(jsonb_build_object('id', seated.elem->>'id', 'weight', 1) ORDER BY (seated.elem->>'is_host')::boolean DESC, lower(COALESCE(seated.elem->>'display_name', '')), seated.elem->>'id'), '[]'::jsonb)
+    SELECT COALESCE(jsonb_agg(jsonb_build_object('id', seated.elem->>'id', 'weight', 1) ORDER BY (seated.elem->>'is_host')::boolean DESC, lower(btrim(COALESCE(seated.elem->>'display_name', ''))), seated.elem->>'id'), '[]'::jsonb)
     INTO v_weights
     FROM (
       SELECT elem
       FROM jsonb_array_elements(v_people) elem
       WHERE COALESCE((elem->>'items_pence')::bigint, 0) > 0
-      ORDER BY (elem->>'is_host')::boolean DESC, lower(COALESCE(elem->>'display_name', '')), elem->>'id'
+      ORDER BY (elem->>'is_host')::boolean DESC, lower(btrim(COALESCE(elem->>'display_name', ''))), elem->>'id'
       LIMIT v_head
     ) seated;
     v_open_seats := GREATEST(0, v_head - COALESCE(jsonb_array_length(v_weights), 0));
@@ -1064,24 +1064,49 @@ $$;
 
 
 
--- Repair rows the first Build 19 pass over-claimed: stale claimed_ticks and
--- NULL-fraction shares that were each given a full unit. Claims are updated
--- in place and never deleted. A second run matches zero rows.
+-- Repair items whose active claims tick past the line. Paid rows stay
+-- untouched, including their pence. An explicit twelfth share keeps the ticks
+-- that fraction names, unless those explicit ticks alone exceed the ticks the
+-- paid rows left behind. Distinct unpaid NULL-fraction people split only the
+-- remainder, and a duplicate row for the same person does not get a second
+-- share. A second run updates no claim or item rows.
 DO $repair$
 DECLARE
   v_item record;
-  v_claim record;
-  v_count integer;
-  v_index integer;
-  v_ticks bigint;
+  v_row record;
+  v_paid_ticks bigint;
+  v_paid_pence bigint;
+  v_explicit_ticks bigint;
+  v_explicit_weight bigint;
+  v_remaining_ticks bigint;
+  v_capacity bigint;
+  v_null_count integer;
   v_base bigint;
   v_rem bigint;
+  v_index integer;
+  v_unpaid_ticks bigint;
+  v_pot bigint;
   v_prev_ticks bigint;
-  v_prev_pence bigint;
+  v_prev_granted bigint;
   v_alloc bigint;
-  v_line bigint;
-  v_total bigint;
+  v_live_ticks bigint;
+  v_share_ready boolean;
 BEGIN
+  -- Keep the share projection from rewriting explicit twelfths while ticks move.
+  PERFORM set_config('split.skip_share_sync', 'on', true);
+  v_share_ready := to_regclass('public.receipt_share_claims') IS NOT NULL
+    AND to_regclass('public.receipt_share_participants') IS NOT NULL;
+
+  DROP TABLE IF EXISTS build19_repair_row;
+  CREATE TEMP TABLE build19_repair_row (
+    claim_id uuid PRIMARY KEY,
+    identity text NOT NULL,
+    created_at timestamptz NOT NULL,
+    explicit_ticks bigint,
+    is_primary boolean NOT NULL DEFAULT false,
+    target_ticks bigint
+  );
+
   FOR v_item IN
     SELECT
       i.id,
@@ -1089,105 +1114,222 @@ BEGIN
       GREATEST(COALESCE(i.line_total_pence, 0), 0) AS line_total_pence
     FROM public.items i
     WHERE COALESCE(i.split_mode, '') IS DISTINCT FROM 'complimentary'
-      AND COALESCE(i.total_ticks, 0) > 0
-      AND (
-        COALESCE((
-          SELECT SUM(c.claimed_ticks)
-          FROM public.bill_item_claims c
-          WHERE c.bill_item_id = i.id
-            AND c.status IN ('claimed', 'paid')
-        ), 0) > i.total_ticks
-        OR COALESCE((
-          SELECT SUM(c.allocated_pence)
-          FROM public.bill_item_claims c
-          WHERE c.bill_item_id = i.id
-            AND c.status IN ('claimed', 'paid')
-        ), 0) > COALESCE(i.line_total_pence, 0)
-        OR (
-          to_regclass('public.receipt_share_claims') IS NOT NULL
-          AND (
-            SELECT COUNT(*)
-            FROM public.receipt_share_claims s
-            WHERE s.item_id = i.id
-              AND s.claimed_twelfths IS NULL
-          ) > 1
-          AND (
-            SELECT COUNT(*)
-            FROM public.bill_item_claims c
-            WHERE c.bill_item_id = i.id
-              AND c.status IN ('claimed', 'paid')
-              AND c.claimed_ticks >= 720720
-          ) >= (
-            SELECT COUNT(*)
-            FROM public.receipt_share_claims s
-            WHERE s.item_id = i.id
-              AND s.claimed_twelfths IS NULL
-          )
-          AND i.total_ticks < 720720 * (
-            SELECT COUNT(*)
-            FROM public.receipt_share_claims s
-            WHERE s.item_id = i.id
-              AND s.claimed_twelfths IS NULL
-          )
-        )
-      )
-  LOOP
-    SELECT COUNT(*)::integer
-    INTO v_count
-    FROM public.bill_item_claims c
-    WHERE c.bill_item_id = v_item.id
-      AND c.status IN ('claimed', 'paid')
-      AND c.claimed_ticks > 0;
-    IF COALESCE(v_count, 0) = 0 THEN
-      CONTINUE;
-    END IF;
-    v_total := v_item.total_ticks;
-    v_line := v_item.line_total_pence;
-    v_base := v_total / v_count;
-    v_rem := v_total % v_count;
-    v_index := 0;
-    v_prev_ticks := 0;
-    v_prev_pence := 0;
-    FOR v_claim IN
-      SELECT c.id
-      FROM public.bill_item_claims c
-      WHERE c.bill_item_id = v_item.id
-        AND c.status IN ('claimed', 'paid')
-        AND c.claimed_ticks > 0
-      ORDER BY c.created_at, c.id
-    LOOP
-      v_index := v_index + 1;
-      v_ticks := v_base + CASE WHEN v_index <= v_rem THEN 1 ELSE 0 END;
-      IF v_ticks <= 0 THEN
-        CONTINUE;
-      END IF;
-      v_alloc := public.ledger_allocate_claim_pence(v_line, v_total, v_prev_ticks, v_prev_pence, v_ticks);
-      UPDATE public.bill_item_claims
-      SET claimed_ticks = v_ticks,
-          allocated_pence = GREATEST(COALESCE(v_alloc, 0), 0)
-      WHERE id = v_claim.id
-        AND (
-          claimed_ticks IS DISTINCT FROM v_ticks
-          OR allocated_pence IS DISTINCT FROM GREATEST(COALESCE(v_alloc, 0), 0)
-        );
-      v_prev_ticks := v_prev_ticks + v_ticks;
-      v_prev_pence := v_prev_pence + GREATEST(COALESCE(v_alloc, 0), 0);
-    END LOOP;
-    UPDATE public.items i
-    SET claimed_ticks = COALESCE((
-      SELECT SUM(c.claimed_ticks)
-      FROM public.bill_item_claims c
-      WHERE c.bill_item_id = i.id
-        AND c.status IN ('claimed', 'paid')
-    ), 0)
-    WHERE i.id = v_item.id
-      AND i.claimed_ticks IS DISTINCT FROM COALESCE((
+      AND COALESCE((
         SELECT SUM(c.claimed_ticks)
         FROM public.bill_item_claims c
         WHERE c.bill_item_id = i.id
           AND c.status IN ('claimed', 'paid')
-      ), 0);
+      ), 0) > COALESCE(i.total_ticks, 0)
+  LOOP
+    TRUNCATE build19_repair_row;
+
+    SELECT COALESCE(SUM(c.claimed_ticks), 0), COALESCE(SUM(c.allocated_pence), 0)
+    INTO v_paid_ticks, v_paid_pence
+    FROM public.bill_item_claims c
+    WHERE c.bill_item_id = v_item.id
+      AND c.status = 'paid';
+
+    v_capacity := GREATEST(0, v_item.total_ticks - v_paid_ticks);
+
+    IF v_share_ready THEN
+      INSERT INTO build19_repair_row (claim_id, identity, created_at, explicit_ticks)
+      SELECT
+        c.id,
+        COALESCE(c.claimant_user_id::text, c.guest_session_id, c.id::text),
+        c.created_at,
+        CASE
+          WHEN share.claimed_twelfths IS NOT NULL
+            THEN GREATEST(share.claimed_twelfths, 0)::bigint * 720720 / 12
+          ELSE NULL
+        END
+      FROM public.bill_item_claims c
+      LEFT JOIN LATERAL (
+        SELECT s.claimed_twelfths
+        FROM public.receipt_share_claims s
+        JOIN public.receipt_share_participants p ON p.id = s.participant_id
+        WHERE s.item_id = v_item.id
+          AND (
+            (
+              nullif(btrim(c.guest_session_id), '') IS NOT NULL
+              AND nullif(btrim(p.guest_session_id), '') = nullif(btrim(c.guest_session_id), '')
+            )
+            OR (
+              nullif(btrim(c.guest_session_id), '') IS NULL
+              AND c.claimant_user_id IS NOT NULL
+              AND p.user_id = c.claimant_user_id
+              AND nullif(btrim(p.guest_session_id), '') IS NULL
+            )
+          )
+        ORDER BY (s.claimed_twelfths IS NULL), s.participant_id
+        LIMIT 1
+      ) share ON true
+      WHERE c.bill_item_id = v_item.id
+        AND c.status = 'claimed';
+    ELSE
+      INSERT INTO build19_repair_row (claim_id, identity, created_at, explicit_ticks)
+      SELECT
+        c.id,
+        COALESCE(c.claimant_user_id::text, c.guest_session_id, c.id::text),
+        c.created_at,
+        NULL::bigint
+      FROM public.bill_item_claims c
+      WHERE c.bill_item_id = v_item.id
+        AND c.status = 'claimed';
+    END IF;
+
+    UPDATE build19_repair_row AS row
+    SET is_primary = true
+    FROM (
+      SELECT DISTINCT ON (identity) claim_id
+      FROM build19_repair_row
+      ORDER BY identity, created_at, claim_id
+    ) AS chosen
+    WHERE row.claim_id = chosen.claim_id;
+
+    UPDATE build19_repair_row AS target
+    SET explicit_ticks = (
+      SELECT MAX(other.explicit_ticks)
+      FROM build19_repair_row AS other
+      WHERE other.identity = target.identity
+    )
+    WHERE target.is_primary
+      AND EXISTS (
+        SELECT 1
+        FROM build19_repair_row AS other
+        WHERE other.identity = target.identity
+          AND other.explicit_ticks IS NOT NULL
+      );
+
+    SELECT COALESCE(SUM(explicit_ticks), 0)
+    INTO v_explicit_weight
+    FROM build19_repair_row
+    WHERE is_primary
+      AND explicit_ticks IS NOT NULL;
+
+    IF v_explicit_weight <= v_capacity THEN
+      UPDATE build19_repair_row
+      SET target_ticks = GREATEST(explicit_ticks, 0)
+      WHERE is_primary
+        AND explicit_ticks IS NOT NULL;
+      v_explicit_ticks := v_explicit_weight;
+    ELSE
+      v_prev_ticks := 0;
+      v_prev_granted := 0;
+      FOR v_row IN
+        SELECT claim_id, explicit_ticks
+        FROM build19_repair_row
+        WHERE is_primary
+          AND explicit_ticks IS NOT NULL
+        ORDER BY identity, claim_id
+      LOOP
+        v_alloc := public.ledger_allocate_claim_pence(
+          v_capacity,
+          v_explicit_weight,
+          v_prev_ticks,
+          v_prev_granted,
+          GREATEST(v_row.explicit_ticks, 0)
+        );
+        UPDATE build19_repair_row
+        SET target_ticks = GREATEST(COALESCE(v_alloc, 0), 0)
+        WHERE claim_id = v_row.claim_id;
+        v_prev_ticks := v_prev_ticks + GREATEST(v_row.explicit_ticks, 0);
+        v_prev_granted := v_prev_granted + GREATEST(COALESCE(v_alloc, 0), 0);
+      END LOOP;
+      v_explicit_ticks := v_prev_granted;
+    END IF;
+
+    v_remaining_ticks := GREATEST(0, v_item.total_ticks - v_paid_ticks - v_explicit_ticks);
+
+    SELECT COUNT(*)::integer
+    INTO v_null_count
+    FROM build19_repair_row
+    WHERE is_primary
+      AND explicit_ticks IS NULL;
+
+    IF v_null_count > 0 THEN
+      v_base := v_remaining_ticks / v_null_count;
+      v_rem := v_remaining_ticks % v_null_count;
+      v_index := 0;
+      FOR v_row IN
+        SELECT claim_id
+        FROM build19_repair_row
+        WHERE is_primary
+          AND explicit_ticks IS NULL
+        ORDER BY identity, claim_id
+      LOOP
+        v_index := v_index + 1;
+        UPDATE build19_repair_row
+        SET target_ticks = v_base + CASE WHEN v_index <= v_rem THEN 1 ELSE 0 END
+        WHERE claim_id = v_row.claim_id;
+      END LOOP;
+    END IF;
+
+    -- claimed_ticks must stay above zero, so a duplicate or an empty share is removed.
+    UPDATE build19_repair_row
+    SET target_ticks = 0
+    WHERE target_ticks IS NULL
+       OR is_primary IS NOT TRUE;
+
+    DELETE FROM public.bill_item_claims AS c
+    USING build19_repair_row AS row
+    WHERE c.id = row.claim_id
+      AND c.status = 'claimed'
+      AND COALESCE(row.target_ticks, 0) <= 0;
+
+    SELECT COALESCE(SUM(target_ticks), 0)
+    INTO v_unpaid_ticks
+    FROM build19_repair_row
+    WHERE is_primary IS TRUE
+      AND COALESCE(target_ticks, 0) > 0;
+
+    v_pot := GREATEST(0, v_item.line_total_pence - v_paid_pence);
+    v_prev_ticks := 0;
+    v_prev_granted := 0;
+    IF v_unpaid_ticks > 0 THEN
+      FOR v_row IN
+        SELECT claim_id, target_ticks
+        FROM build19_repair_row
+        WHERE is_primary IS TRUE
+          AND COALESCE(target_ticks, 0) > 0
+        ORDER BY identity, claim_id
+      LOOP
+        v_alloc := public.ledger_allocate_claim_pence(
+          v_pot,
+          v_unpaid_ticks,
+          v_prev_ticks,
+          v_prev_granted,
+          v_row.target_ticks
+        );
+        UPDATE public.bill_item_claims
+        SET claimed_ticks = v_row.target_ticks,
+            allocated_pence = GREATEST(COALESCE(v_alloc, 0), 0)
+        WHERE id = v_row.claim_id
+          AND status = 'claimed'
+          AND (
+            claimed_ticks IS DISTINCT FROM v_row.target_ticks
+            OR allocated_pence IS DISTINCT FROM GREATEST(COALESCE(v_alloc, 0), 0)
+          );
+        v_prev_ticks := v_prev_ticks + v_row.target_ticks;
+        v_prev_granted := v_prev_granted + GREATEST(COALESCE(v_alloc, 0), 0);
+      END LOOP;
+    END IF;
+
+    SELECT COALESCE(SUM(c.claimed_ticks), 0)
+    INTO v_live_ticks
+    FROM public.bill_item_claims c
+    WHERE c.bill_item_id = v_item.id
+      AND c.status IN ('claimed', 'paid');
+
+    -- The item counter cannot exceed total_ticks. Paid rows are not rewritten,
+    -- so the stored counter is the live active sum capped at the line.
+    UPDATE public.items AS i
+    SET claimed_ticks = LEAST(GREATEST(COALESCE(i.total_ticks, 0), 0), v_live_ticks)
+    WHERE i.id = v_item.id
+      AND i.claimed_ticks IS DISTINCT FROM LEAST(GREATEST(COALESCE(i.total_ticks, 0), 0), v_live_ticks);
   END LOOP;
+
+  DROP TABLE IF EXISTS build19_repair_row;
+  PERFORM set_config('split.skip_share_sync', 'off', true);
 END
 $repair$;
 

@@ -134,6 +134,24 @@ export function tablePartySizeOnSelect(totalParticipants: number): number {
   return Math.min(MAX_SERVICE_PARTY, Math.max(2, count));
 }
 
+/**
+ * People in an even service split.
+ * A saved 1-of-N size wins, then the table headcount, then everyone on the
+ * bill and never fewer than two. Matches SQL
+ * `COALESCE(service_party_size, table_headcount, ...)`.
+ */
+export function equalSplitWayCount(
+  servicePartySize: number | null | undefined,
+  tableHeadcount: number | null | undefined,
+  peopleCount: number,
+): number {
+  const party = savedPartySize(servicePartySize);
+  if (party != null) return party;
+  const headcount = savedPartySize(tableHeadcount);
+  if (headcount != null) return headcount;
+  return tablePartySizeOnSelect(peopleCount);
+}
+
 /** Seats in `partySize` that nobody is sitting in. */
 export function unassignedSeatCount(partySize: number, seatedCount: number): number {
   const seats = clampPartySize(partySize);

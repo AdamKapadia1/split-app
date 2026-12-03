@@ -22,8 +22,8 @@ import { participantShareLabel } from '@/utils/receiptViewModel';
 import { footerCanSettle, participantSharePaid, splitFooterCta, splitParticipantTotals } from '@/utils/splitFooter';
 import { itemLinePence, itemSplitMode, itemTotalTicks, remainingCapacityLabel, unitStepperLabel } from '@/utils/splitAssignment';
 import { claimGuestsFromClaims, mergeSplitRoster, serviceSeatFor, type ShareSeat, type SplitPerson } from '@/utils/splitRoster';
-import { equalServiceEachLabel, initialServiceSelection, tablePartySizeOnSelect } from '@/utils/tableService';
-import { retainLedgerSummary, type CanonicalLedgerSummary } from '@/utils/canonicalLedger';
+import { equalServiceEachLabel, equalSplitWayCount, initialServiceSelection, tablePartySizeOnSelect } from '@/utils/tableService';
+import { takeFreshLedgerSummary, type CanonicalLedgerSummary } from '@/utils/canonicalLedger';
 
 const COLORS = [theme.colors.accent, '#C084FC', '#22D3EE', theme.colors.positive, '#F472B6', theme.colors.warning];
 
@@ -94,8 +94,22 @@ export default function SplitScreen() {
   const [settling, setSettling] = useState(false);
   const lock = useRef<string | null>(null);
   const settleLock = useRef(false);
+  const summaryRequestSeqRef = useRef(0);
   const listRef = useRef<ScrollViewInstance>(null);
   const nameInput = useRef<TextInputInstance>(null);
+
+  const refreshServerSummary = useCallback(async () => {
+    if (!receiptId) return;
+    const requestSeq = summaryRequestSeqRef.current + 1;
+    summaryRequestSeqRef.current = requestSeq;
+    const summary = await receiptService.fetchLedgerSummary(receiptId);
+    setServerSummary((previous) => takeFreshLedgerSummary(
+      previous,
+      summary,
+      requestSeq,
+      summaryRequestSeqRef.current,
+    ));
+  }, [receiptId]);
 
   const goBack = useCallback(() => {
     if (router.canGoBack()) router.back();
@@ -156,15 +170,14 @@ export default function SplitScreen() {
       }
       const share = await billShareService.getShareStatus(receiptId).catch(() => null);
       setShareToken(share?.shareEnabled ? share.shareToken : null);
-      const summary = await receiptService.fetchLedgerSummary(receiptId);
-      setServerSummary((previous) => retainLedgerSummary(previous, summary));
+      await refreshServerSummary();
       setSelectedKey((current) => current ?? meResult?.userId ?? null);
     } catch {
       setNotice('Could not load this bill.');
     } finally {
       setLoading(false);
     }
-  }, [applyClaims, receiptId]);
+  }, [applyClaims, receiptId, refreshServerSummary]);
 
   useFocusEffect(useCallback(() => {
     void load();
@@ -187,6 +200,9 @@ export default function SplitScreen() {
   const displayedParty = serviceMode === 'table'
     ? (servicePartySize ?? tablePartySizeOnSelect(people.length))
     : tablePartySizeOnSelect(people.length);
+  const splitWayCount = serviceMode === 'table'
+    ? displayedParty
+    : equalSplitWayCount(servicePartySize, receipt?.table_headcount, people.length);
   const serviceSeats = useMemo(
     () => people.map((person) => serviceSeatFor(person, receipt?.host_id ?? null)),
     [people, receipt?.host_id],
@@ -242,8 +258,10 @@ export default function SplitScreen() {
 
   async function refreshClaims(source = items) {
     if (!receiptId || !receipt) return;
+    const summaryPromise = refreshServerSummary();
     const liveClaims = await receiptService.listBillItemClaims(receiptId);
     applyClaims(liveClaims, source);
+    await summaryPromise;
     if (!receipt.group_id || !paidById) return;
     const memberIds = people.flatMap((person) => (person.userId ? [person.userId] : []));
     if (memberIds.length === 0) return;
@@ -409,7 +427,7 @@ export default function SplitScreen() {
       serviceSplitMode: next,
       servicePartySize: syncedParty,
       serviceClaimKey: next === 'claim' ? claimKey : null,
-    }).then(() => {
+    }).then(async () => {
       setReceipt((current) => current ? {
         ...current,
         table_headcount: syncedHeadcount,
@@ -418,15 +436,19 @@ export default function SplitScreen() {
         service_party_size: syncedParty,
         service_claim_key: next === 'claim' ? claimKey : null,
       } : current);
+      await refreshServerSummary();
     }).catch(() => setNotice('Could not save the service split.'));
   }
 
   function stepTable(delta: number) {
     if (serviceMode !== 'table') {
-      saveService('table', tablePartySizeOnSelect(people.length), null);
+      const base = serviceMode === 'equal'
+        ? Math.min(50, Math.max(2, splitWayCount + delta))
+        : tablePartySizeOnSelect(people.length);
+      saveService('table', base, null);
       return;
     }
-    const next = Math.min(50, Math.max(1, displayedParty + delta));
+    const next = Math.min(50, Math.max(1, splitWayCount + delta));
     saveService('table', next, null);
   }
   const serviceMinor = receipt.service_charge_pence ?? toMinorUnits(Number(receipt.service_charge || 0));
@@ -556,7 +578,7 @@ export default function SplitScreen() {
             <Pressable
               key={person.key}
             accessibilityRole="button"
-            accessibilityLabel={personMarked ? `${person.name}, ${formatPence(ledger.totals[person.key]?.totalMinor ?? 0)}, paid` : `${person.name}, ${formatPence(ledger.totals[person.key]?.totalMinor ?? 0)}`}
+            accessibilityLabel={personMarked ? `${person.name}, ${formatPence(personTotal)}, paid` : `${person.name}, ${formatPence(personTotal)}`}
             accessibilityState={{ selected: active, disabled: false }}
             disabled={false}
               onPress={() => {
@@ -570,7 +592,7 @@ export default function SplitScreen() {
               </View>
               <View style={styles.personCopy}>
                 <Text style={styles.personName} numberOfLines={1}>{person.name}</Text>
-                <Text style={[styles.personAmount, personMarked && styles.personPaid]}>{formatPence(ledger.totals[person.key]?.totalMinor ?? 0)}</Text>
+                <Text style={[styles.personAmount, personMarked && styles.personPaid]}>{formatPence(personTotal)}</Text>
               </View>
             </Pressable>
           );
@@ -617,7 +639,7 @@ export default function SplitScreen() {
                 <Text style={styles.itemName}>Service charge</Text>
                 <Text style={styles.serviceSubtitle}>
                   {serviceControls.subtitle === 'Equal'
-                    ? `Split ${displayedParty} ways · ${equalServiceEachLabel(serviceMinor, displayedParty)}`
+                    ? `Split ${splitWayCount} ways · ${equalServiceEachLabel(serviceMinor, splitWayCount)}`
                     : 'Proportional'}
                 </Text>
               </View>
@@ -634,7 +656,7 @@ export default function SplitScreen() {
                   <Pressable
                     accessibilityRole="button"
                     accessibilityState={{ selected: serviceIsEqual }}
-                    onPress={() => saveService('table', Math.max(2, displayedParty), null)}
+                    onPress={() => saveService('table', Math.max(2, serviceIsEqual ? splitWayCount : displayedParty), null)}
                     style={[styles.segmentItem, serviceIsEqual && styles.segmentOn]}
                   >
                     <Text style={[styles.segmentText, serviceIsEqual && styles.segmentTextOn]}>Equal</Text>
@@ -648,21 +670,21 @@ export default function SplitScreen() {
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="Fewer people"
-                  accessibilityState={{ disabled: displayedParty <= 2 }}
-                  disabled={displayedParty <= 2}
+                  accessibilityState={{ disabled: splitWayCount <= 2 }}
+                  disabled={splitWayCount <= 2}
                   onPress={() => stepTable(-1)}
-                  style={[styles.adjustStep, displayedParty <= 2 && styles.controlOff]}
+                  style={[styles.adjustStep, splitWayCount <= 2 && styles.controlOff]}
                 >
                   <Text style={styles.adjustStepText}>−</Text>
                 </Pressable>
-                <Text style={styles.adjustCount}>{displayedParty}</Text>
+                <Text style={styles.adjustCount}>{splitWayCount}</Text>
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="More people"
-                  accessibilityState={{ disabled: displayedParty >= 50 }}
-                  disabled={displayedParty >= 50}
+                  accessibilityState={{ disabled: splitWayCount >= 50 }}
+                  disabled={splitWayCount >= 50}
                   onPress={() => stepTable(1)}
-                  style={[styles.adjustStep, displayedParty >= 50 && styles.controlOff]}
+                  style={[styles.adjustStep, splitWayCount >= 50 && styles.controlOff]}
                 >
                   <Text style={styles.adjustStepText}>+</Text>
                 </Pressable>
