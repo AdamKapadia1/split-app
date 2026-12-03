@@ -1,7 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import { Image } from 'expo-image';
-import { manipulateAsync, SaveFormat } from 'expo-image-manipulator';
+import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
 import * as ImagePicker from 'expo-image-picker';
 import { LinearGradient } from 'expo-linear-gradient';
 import { router, useIsFocused, useLocalSearchParams } from 'expo-router';
@@ -18,12 +18,12 @@ import { ensureAiScanConsent } from '@/lib/aiConsent';
 import { supabase } from '@/lib/supabase';
 import { uploadReceiptImage } from '@/services/ReceiptImageService';
 import { receiptService } from '@/services/ReceiptService';
-import { formatScanLimitMessage, ReceiptScanError, SCAN_PIPELINE_TIMEOUT_MS, VisionService, type ScannedReceipt } from '@/services/VisionService';
+import { consumeScanPhaseMs, formatScanLimitMessage, ReceiptScanError, SCAN_PIPELINE_TIMEOUT_MS, VisionService, type ScannedReceipt } from '@/services/VisionService';
 import { theme } from '@/theme/theme';
 import { mapErrorToUserMessage, readSafeErrorCode } from '@/utils/errorMapper';
 import { hapticImpactLight, hapticImpactMedium, hapticSelection, hapticSuccess, hapticWarning } from '@/utils/haptics';
 import { logger } from '@/utils/logger';
-import { RECEIPT_IMAGE_JPEG_QUALITY, RECEIPT_IMAGE_MAX_WIDTH } from '@/utils/receiptImage';
+import { logScanMetrics, payloadKb, prepareScanPhoto, runAgileScan, SCAN_PHOTO_JPEG_QUALITY, SCAN_PHOTO_MAX_WIDTH, SCAN_STAGE_LABEL } from '@/utils/scanPlumbing';
 import { isValidGroupUuid } from '@/utils/receiptHistory';
 
 type CaptureJob = {
@@ -56,6 +56,7 @@ export default function ScanScreen() {
   const [torchEnabled, setTorchEnabled] = useState(false);
   const [previewUri, setPreviewUri] = useState<string | null>(null);
   const [phase, setPhase] = useState<Phase>('idle');
+  const [stageLabel, setStageLabel] = useState<(typeof SCAN_STAGE_LABEL)[keyof typeof SCAN_STAGE_LABEL]>(SCAN_STAGE_LABEL.preparing);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [destinationOpen, setDestinationOpen] = useState(false);
@@ -149,7 +150,7 @@ export default function ScanScreen() {
       try {
         photo = await cameraRef.current?.takePictureAsync({
           base64: true,
-          quality: 0.5,
+          quality: SCAN_PHOTO_JPEG_QUALITY,
           exif: false,
         });
       } catch {
@@ -178,12 +179,13 @@ export default function ScanScreen() {
       try {
         const picked = await ImagePicker.launchImageLibraryAsync({
           mediaTypes: ['images'],
-          quality: 0.9,
+          quality: SCAN_PHOTO_JPEG_QUALITY,
+          base64: true,
         });
         if (picked.canceled) return;
         uri = picked.assets[0]?.uri;
-        if (!uri) throw new Error('Could not read the photo.');
-        base64 = await readReceiptBase64(uri);
+        base64 = picked.assets[0]?.base64 ?? undefined;
+        if (!uri || !base64) throw new Error('Could not read the photo.');
       } catch {
         logger.error('scan', { code: 'IMPORT_FAILED' });
         hapticWarning();
@@ -227,10 +229,11 @@ export default function ScanScreen() {
     jobRef.current = job;
     setPreviewUri(job.uri);
     setErrorMessage(null);
-    setPhase('uploading');
+    setPhase('reading');
+    setStageLabel(SCAN_STAGE_LABEL.preparing);
     setTorchEnabled(false);
 
-    let stage: 'create_receipt' | 'upload_image' | 'parse' | 'save_items' | 'save_totals' = 'create_receipt';
+    let stage: 'prepare' | 'parse' | 'save_items' | 'save_totals' = 'prepare';
     try {
       if (!(await ensureAiScanConsent())) {
         clearCapture();
@@ -241,65 +244,93 @@ export default function ScanScreen() {
       const userId = session?.user?.id;
       if (!userId) throw new Error('Please sign in again.');
 
-      if (!job.receiptId) {
-        stage = 'create_receipt';
-        const created = await receiptService.createEmptyReceipt(userId, job.groupId);
-        job.receiptId = created.id;
-        jobRef.current = job;
-      }
+      let creating: Promise<string> | null = null;
+      const ensureReceipt = async () => {
+        if (job.receiptId) return job.receiptId;
+        if (!creating) {
+          creating = receiptService.createEmptyReceipt(userId, job.groupId).then((created) => {
+            job.receiptId = created.id;
+            jobRef.current = job;
+            return created.id;
+          });
+        }
+        return creating;
+      };
 
-      if (!job.uploaded) {
-        stage = 'upload_image';
-        const imagePath = await uploadReceiptImage(userId, job.receiptId, job.uri);
-        await receiptService.setReceiptImagePath(job.receiptId, imagePath);
-        job.uploaded = true;
-        jobRef.current = job;
-      }
-
-      setPhase('reading');
-      if (!job.parsed) {
-        stage = 'parse';
-        job.parsed = await analyzeReceiptWithinBudget(job.base64);
-        jobRef.current = job;
-      }
-      const parsed = job.parsed;
-      if (!parsed) throw new Error('Could not read the line items. Please try again.');
-
-      if (!job.itemsSaved && parsed.items.length > 0) {
-        stage = 'save_items';
-        await receiptService.addScannedItems(
-          job.receiptId,
-          parsed.items.map((item) => ({
-            original_name: item.name,
-            display_name: item.name,
-            price: item.price,
-            quantity: item.quantity > 0 ? item.quantity : 1,
-            line_total_pence: item.lineTotalMinor,
-            is_tax_exempt: false,
-          })),
-        );
-        job.itemsSaved = true;
-        jobRef.current = job;
-      }
-
-      stage = 'save_totals';
-      await receiptService.updateReceiptTotals(job.receiptId, {
-        merchant_name: parsed.merchant_name,
-        subtotal: parsed.subtotal,
-        tax_amount: parsed.tax,
-        service_charge: parsed.service,
-        total_amount: parsed.total,
-        status: 'open',
-        claimable_subtotal_pence: parsed.claimableSubtotalPence,
-        service_charge_pence: parsed.serviceChargePence,
-        discount_pence: parsed.discountPence,
-        grand_total_pence: parsed.grandTotalPence,
-        variance_pence: parsed.variancePence,
-        reconciliation_status: parsed.reconciliationStatus,
-        scanned_on: parsed.isoDate,
-        date_confidence: parsed.dateConfidence,
-        informational_vat_pence: parsed.informationalVatPence,
+      const parsed = await runAgileScan({
+        onStage: (next) => setStageLabel(SCAN_STAGE_LABEL[next]),
+        prepare: async () => {
+          stage = 'prepare';
+          const photo = await prepareScanPhoto({
+            uri: job.uri,
+            base64: job.base64,
+            manipulate: resizeScanPhoto,
+          });
+          job.uri = photo.uri;
+          job.base64 = photo.base64;
+          jobRef.current = job;
+          return { base64: photo.base64, payloadKb: payloadKb(photo.base64) };
+        },
+        scan: async (base64) => {
+          stage = 'parse';
+          if (job.parsed) return job.parsed;
+          job.parsed = await analyzeReceiptWithinBudget(base64);
+          jobRef.current = job;
+          return job.parsed;
+        },
+        upload: async () => {
+          try {
+            const receiptId = await ensureReceipt();
+            if (job.uploaded) return;
+            const imagePath = await uploadReceiptImage(userId, receiptId, job.uri);
+            await receiptService.setReceiptImagePath(receiptId, imagePath);
+            job.uploaded = true;
+            jobRef.current = job;
+          } catch (error) {
+            logger.warn('scan', { code: 'UPLOAD_SKIPPED', error });
+          }
+        },
+        save: async (scanned) => {
+          const receiptId = await ensureReceipt();
+          stage = 'save_items';
+          if (!job.itemsSaved && scanned.items.length > 0) {
+            await receiptService.addScannedItems(
+              receiptId,
+              scanned.items.map((item) => ({
+                original_name: item.name,
+                display_name: item.name,
+                price: item.price,
+                quantity: item.quantity > 0 ? item.quantity : 1,
+                line_total_pence: item.lineTotalMinor,
+                is_tax_exempt: false,
+              })),
+            );
+            job.itemsSaved = true;
+            jobRef.current = job;
+          }
+          stage = 'save_totals';
+          await receiptService.updateReceiptTotals(receiptId, {
+            merchant_name: scanned.merchant_name,
+            subtotal: scanned.subtotal,
+            tax_amount: scanned.tax,
+            service_charge: scanned.service,
+            total_amount: scanned.total,
+            status: 'open',
+            claimable_subtotal_pence: scanned.claimableSubtotalPence,
+            service_charge_pence: scanned.serviceChargePence,
+            discount_pence: scanned.discountPence,
+            grand_total_pence: scanned.grandTotalPence,
+            variance_pence: scanned.variancePence,
+            reconciliation_status: scanned.reconciliationStatus,
+            scanned_on: scanned.isoDate,
+            date_confidence: scanned.dateConfidence,
+            informational_vat_pence: scanned.informationalVatPence,
+          });
+        },
+        reconcileMs: () => consumeScanPhaseMs().reconcileMs,
+        log: logScanMetrics,
       });
+      if (!parsed || !job.receiptId) throw new Error('Could not read the line items. Please try again.');
 
       const receiptId = job.receiptId;
       clearCapture();
@@ -327,8 +358,6 @@ export default function ScanScreen() {
 
   const cameraReady = Boolean(permission?.granted);
   const showPermissionCard = Boolean(permission && !permission.granted && !previewUri && phase === 'idle');
-  const stageLabel = phase === 'reading' ? 'Reading items & totals...' : 'Uploading receipt...';
-
   return (
     <View style={styles.screen}>
       {cameraReady ? (
@@ -573,14 +602,22 @@ async function analyzeReceiptWithinBudget(base64: string): Promise<ScannedReceip
   }
 }
 
-async function readReceiptBase64(uri: string): Promise<string> {
-  const saved = await manipulateAsync(
-    uri,
-    [{ resize: { width: RECEIPT_IMAGE_MAX_WIDTH } }],
-    { compress: RECEIPT_IMAGE_JPEG_QUALITY, format: SaveFormat.JPEG, base64: true },
-  );
-  if (!saved.base64) throw new Error('Could not read the photo.');
-  return saved.base64;
+async function resizeScanPhoto(uri: string): Promise<{ uri: string; base64: string | null }> {
+  if (typeof ImageManipulator?.manipulate !== 'function') {
+    throw new Error('manipulator unavailable');
+  }
+  const context = ImageManipulator.manipulate(uri);
+  let image = await context.renderAsync();
+  if (image.width > SCAN_PHOTO_MAX_WIDTH) {
+    context.reset().resize({ width: SCAN_PHOTO_MAX_WIDTH });
+    image = await context.renderAsync();
+  }
+  const saved = await image.saveAsync({
+    compress: SCAN_PHOTO_JPEG_QUALITY,
+    format: SaveFormat.JPEG,
+    base64: true,
+  });
+  return { uri: saved.uri, base64: saved.base64 ?? null };
 }
 
 function scanFailureMessage(error: unknown): string {

@@ -15,7 +15,6 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { SplitCountdownCard } from '@/components/SplitCountdownCard';
 import { VelorBrand } from '@/components/VelorBrand';
 import { APP_NAME, APP_TAGLINE } from '@/constants/brand';
 import { luxury } from '@/constants/theme';
@@ -27,6 +26,7 @@ import {
   type SharedBill,
   BillShareServiceError,
 } from '@/services/BillShareService';
+import { receiptService } from '@/services/ReceiptService';
 import {
   canMarkSharePaid,
   hostConfirmActionLabel,
@@ -41,14 +41,9 @@ import { formatPence } from '@/utils/money';
 import { computeSplitLedger } from '@/utils/settlements';
 import { beginLocalMutation, captureEpoch, createSyncGate, finishLocalMutation, mayApplyRemoteSnapshot } from '@/utils/splitSync';
 import { allocateUnitMinor } from '@/utils/receiptLedger';
-import {
-  fractionTwelfths,
-  guestBillLedger,
-  guestItemAllocation,
-  guestVatCaption,
-  TWELFTHS_PER_UNIT,
-  unitsLeftLabel,
-} from '@/utils/guestShareLedger';
+import { fractionTwelfths, TWELFTHS_PER_UNIT, unitsLeftLabel } from '@/utils/guestShareLedger';
+import { summaryFromSharedBill, vatCaption, type CanonicalLedgerSummary } from '@/utils/canonicalLedger';
+import { itemControlModel, nextExpandedSplitItem, serviceControlModel } from '@/utils/compactSplitControls';
 import {
   confirmationFailure,
   reconcilePendingPayment,
@@ -80,6 +75,8 @@ export default function SharedSplitScreen() {
   const [draftName, setDraftName] = useState('');
   const [joining, setJoining] = useState(false);
   const [busyItemId, setBusyItemId] = useState<string | null>(null);
+  const [expandedSplitItemId, setExpandedSplitItemId] = useState<string | null>(null);
+  const [remoteSummary, setRemoteSummary] = useState<CanonicalLedgerSummary | null>(null);
   const [paying, setPaying] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -269,28 +266,6 @@ export default function SharedSplitScreen() {
     }
   }
 
-  async function claimService() {
-    if (!bill || !participantId || busy.current) return;
-    if (bill.bill.serviceAssignment !== 'claim') return;
-    const release = tryAcquireLocks([busy]);
-    if (!release) return;
-    const previous = bill;
-    beginLocalMutation(syncGate.current);
-    setNotice(null);
-    try {
-      const next = await billShareService.mutateSharedBill(token, 'set_service_claim', {
-        participant_id: participantId,
-      });
-      if (next) setBill(next);
-    } catch (error) {
-      setBill(previous);
-      setNotice(error instanceof BillShareServiceError ? error.message : 'Could not claim the service charge.');
-    } finally {
-      release();
-      finishLocalMutation(syncGate.current);
-    }
-  }
-
   async function confirmHostItems() {
     if (!bill || !bill.bill.viewerIsHost || confirming) return;
     const ids = hostDraft ?? hostItemIds(bill);
@@ -471,42 +446,56 @@ export default function SharedSplitScreen() {
     hostConfirmed,
     hostPreviewItemIds: bill.bill.viewerIsHost && person?.isHost ? selectedHostItems : undefined,
   }) : null;
-  const serviceSeats = bill ? bill.participants.map((entry) => ({
-    id: entry.id,
-    isHost: entry.isHost,
-    name: entry.displayName.trim(),
-    tieBreak: entry.id,
-  })) : [];
-  const guestLedger = bill ? guestBillLedger({
-    printedTotalMinor: bill.bill.totalPence,
-    serviceMinor: bill.bill.serviceChargePence,
-    serviceMode: bill.bill.serviceAssignment,
-    serviceClaimedBy: bill.bill.serviceClaimedBy,
+  const localSummary = bill ? summaryFromSharedBill({
+    totalPence: bill.bill.totalPence,
+    servicePence: bill.bill.serviceChargePence,
+    informationalVatPence: bill.bill.informationalVatPence,
+    serviceAssignment: bill.bill.serviceAssignment,
     servicePartySize: bill.bill.servicePartySize,
-    serviceSeats,
-    participantIds: bill.participants.map((entry) => entry.id),
+    participants: bill.participants.map((entry) => ({
+      id: entry.id,
+      displayName: entry.displayName,
+      isHost: entry.isHost,
+      isPaid: entry.isPaid,
+    })),
     items: bill.items.map((item) => ({
-      lineTotalMinor: item.lineTotalPence,
+      id: item.id,
       quantity: item.quantity,
-      claims: item.claimedBy.map((entry) => ({ participantId: entry.id, twelfths: entry.claimedTwelfths })),
+      lineTotalPence: item.lineTotalPence,
+      claimedBy: item.claimedBy.map((entry) => ({
+        id: entry.id,
+        claimedTwelfths: entry.claimedTwelfths,
+        isHost: entry.isHost,
+      })),
     })),
   }) : null;
-  const myItems = participantId && guestLedger ? guestLedger.itemShares[participantId] ?? 0 : 0;
-  const myService = participantId && guestLedger ? guestLedger.serviceShares[participantId] ?? 0 : 0;
-  const myShare = myItems + myService;
-  const vatCaption = bill ? guestVatCaption({
-    informationalVatPence: bill.bill.informationalVatPence,
-    vatPence: bill.bill.vatPence,
-    itemsPence: bill.items.reduce((sum, item) => sum + item.lineTotalPence, 0),
-    servicePence: bill.bill.serviceChargePence,
-    totalPence: bill.bill.totalPence,
-  }) : null;
+  const summary = remoteSummary ?? localSummary;
+  const mine = participantId ? summary?.participants.find((entry) => entry.id === participantId) ?? null : null;
+  const myItems = mine?.itemsPence ?? 0;
+  const myService = (mine?.servicePence ?? 0) - (mine?.discountPence ?? 0);
+  const myShare = mine?.totalPence ?? 0;
+  const showShareMath = mine != null && (mine.servicePence !== 0 || mine.discountPence !== 0);
+  const vatLine = summary ? vatCaption(summary.vatPence, summary.grandTotalPence) : null;
+  const claimedCount = summary?.fullyClaimedItemsCount ?? 0;
+  const claimableCount = summary?.claimableItemsCount ?? bill?.items.length ?? 0;
+  const claimedPct = claimableCount === 0 ? 0 : Math.round((claimedCount / claimableCount) * 100);
   useWebSplitRealtime({
     shareToken: usableToken ? token : null,
     receiptId: bill?.bill.id ?? null,
-    settled: splitLedger?.isAllSettled ?? false,
+    settled: summary?.isFullySettled ?? false,
     onRefresh: refreshFromSync,
   });
+  useEffect(() => {
+    const receiptId = bill?.bill.id;
+    if (!receiptId || !usableToken) return;
+    let cancelled = false;
+    void receiptService.fetchLedgerSummary(receiptId, token).then((next) => {
+      if (!cancelled) setRemoteSummary(next);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [bill, token, usableToken]);
   const hostMode = hostConfirmMode({
     confirmed: hostConfirmed,
     selectedCount: selectedHostItems.length,
@@ -593,33 +582,32 @@ export default function SharedSplitScreen() {
         {phase === 'ready' && bill ? (
           <ScrollView contentContainerStyle={styles.scroll} showsVerticalScrollIndicator={false}>
             <View style={styles.hero}>
-              {splitLedger?.isAllSettled ? <Text style={styles.allSettled}>All Settled</Text> : null}
+              {summary?.isFullySettled ? <Text style={styles.allSettled}>All settled</Text> : null}
               <Text style={styles.merchant}>{bill.bill.merchantName}</Text>
               <Text style={styles.date}>{formatUkDate(bill.bill.createdAt || bill.bill.billDate)}</Text>
-              {vatCaption ? <Text style={styles.meta}>{vatCaption}</Text> : null}
-              {guestLedger ? (
-                <View style={styles.balanceRow}>
-                  <View style={styles.balanceCol}>
-                    <Text style={styles.kicker}>Bill total</Text>
-                    <Text style={styles.figure}>{formatPence(bill.bill.totalPence)}</Text>
-                  </View>
-                  <View style={styles.balanceCol}>
-                    <Text style={styles.kicker}>Unassigned</Text>
-                    <Text style={[styles.figure, guestLedger.unassignedMinor === 0 && styles.figureClear]}>{formatPence(guestLedger.unassignedMinor)}</Text>
-                  </View>
-                  <View style={styles.balanceCol}>
-                    <Text style={styles.kicker}>Your share</Text>
-                    <Text style={styles.figure}>{formatPence(myShare)}</Text>
-                  </View>
+              <Text style={styles.meta}>{vatLine ?? 'UK VAT-inclusive'}</Text>
+              <View style={styles.balanceRow}>
+                <View style={styles.balanceCol}>
+                  <Text style={styles.kicker}>Bill total</Text>
+                  <Text style={styles.figure}>{formatPence(summary?.grandTotalPence ?? bill.bill.totalPence)}</Text>
                 </View>
+                <View style={styles.balanceCol}>
+                  <Text style={styles.kicker}>Left to claim</Text>
+                  <Text style={[styles.figure, (summary?.unclaimedTotalPence ?? 0) === 0 && styles.figureClear]}>{formatPence(summary?.unclaimedTotalPence ?? 0)}</Text>
+                </View>
+                <View style={styles.balanceCol}>
+                  <Text style={styles.kicker}>Your share</Text>
+                  <Text style={styles.figure}>{formatPence(myShare)}</Text>
+                </View>
+              </View>
+              {showShareMath ? (
+                <Text style={styles.meta}>{`Items ${formatPence(myItems)} + Service ${formatPence(myService)} = ${formatPence(myShare)}`}</Text>
               ) : null}
-              {participantId ? (
-                <Text style={styles.meta}>{`Items ${formatPence(myItems)} + Service ${formatPence(myService)} = Total ${formatPence(myShare)}`}</Text>
-              ) : null}
+              <View style={styles.track}>
+                <View style={[styles.fill, { width: `${summary?.isFullySettled ? 100 : claimedPct}%` }]} />
+              </View>
+              <Text style={styles.progressLabel}>{`${claimedCount} of ${claimableCount} items claimed · ${formatPence(summary?.owedToHostPence ?? 0)} left to pay ${hostName}`}</Text>
             </View>
-            {splitLedger ? (
-              <SplitCountdownCard ledger={splitLedger} hostName={hostName} reconciled={bill.bill.isReconciled} />
-            ) : null}
 
             <Text style={styles.section}>Who are you?</Text>
             <Text style={styles.prompt}>{whoAreYouPrompt(hostName)}</Text>
@@ -670,53 +658,77 @@ export default function SharedSplitScreen() {
             <View style={styles.list}>
               {bill.items.map((item) => {
                 const mine = item.claimedBy.find((entry) => entry.id === participantId);
-                const allocation = guestItemAllocation({
-                  lineTotalMinor: item.lineTotalPence,
-                  quantity: item.quantity,
-                  claims: item.claimedBy.map((entry) => ({ participantId: entry.id, twelfths: entry.claimedTwelfths })),
-                });
                 const mineTwelfths = mine ? (mine.claimedTwelfths ?? item.quantity * TWELFTHS_PER_UNIT) : 0;
                 const mineUnits = Math.floor(mineTwelfths / TWELFTHS_PER_UNIT);
                 const units = allocateUnitMinor(item.lineTotalPence, item.quantity);
                 const each = units[0] ?? 0;
                 const canEdit = Boolean(participantId) && (!person?.isHost || bill.bill.viewerIsHost);
+                const controls = itemControlModel({
+                  splitMode: item.quantity > 1 ? 'units' : 'single',
+                  quantity: item.quantity,
+                  expanded: expandedSplitItemId === item.id,
+                });
+                const takenTwelfths = item.claimedBy.reduce((sum, entry) => sum + (entry.claimedTwelfths ?? item.quantity * TWELFTHS_PER_UNIT), 0);
+                const remainingTwelfths = Math.max(0, item.quantity * TWELFTHS_PER_UNIT - takenTwelfths);
                 return (
-                  <View
+                  <Pressable
                     key={item.id}
+                    accessibilityRole="button"
+                    disabled={!canEdit || mutating}
+                    onPress={() => {
+                      if (!canEdit) return;
+                      if (controls.kind === 'units') {
+                        const next = mineTwelfths > 0 ? mineTwelfths - TWELFTHS_PER_UNIT : mineTwelfths + TWELFTHS_PER_UNIT;
+                        void setTwelfths(item.id, Math.max(0, next));
+                        return;
+                      }
+                      void setTwelfths(item.id, mineTwelfths > 0 ? 0 : TWELFTHS_PER_UNIT);
+                    }}
                     style={[styles.item, mine && styles.itemMine]}
                   >
                     <View style={styles.itemTop}>
-                      <View style={styles.itemNameRow}>
-                        <View style={styles.qty}><Text style={styles.qtyText}>{`${item.quantity}×`}</Text></View>
-                        <View style={styles.itemCopy}>
-                          <Text style={styles.itemName}>{item.name}</Text>
-                          {item.quantity > 1 ? <Text style={styles.each}>{`${formatPence(each)} each`}</Text> : null}
-                        </View>
+                      <View style={styles.itemCopy}>
+                        <Text style={styles.itemName} numberOfLines={1}>{`${item.quantity}× ${item.name}`}</Text>
+                        {item.quantity > 1 ? <Text style={styles.each}>{`${formatPence(each)} ea`}</Text> : controls.kind === 'units' ? null : (
+                          remainingTwelfths > 0 && remainingTwelfths < TWELFTHS_PER_UNIT
+                            ? <Text style={styles.each}>{unitsLeftLabel(remainingTwelfths, item.quantity)}</Text>
+                            : null
+                        )}
                       </View>
+                      {item.claimedBy.length > 0 ? (
+                        <View style={styles.avatars}>
+                          {item.claimedBy.map((entry, index) => (
+                            <View key={entry.id} style={[styles.avatar, index > 0 && styles.avatarOverlap]}>
+                              <Text style={styles.avatarText}>{initials(entry.displayName)}</Text>
+                            </View>
+                          ))}
+                        </View>
+                      ) : null}
+                      {controls.showStepper && canEdit ? (
+                        <View style={styles.stepper}>
+                          <Pressable accessibilityRole="button" accessibilityLabel="Release one" disabled={mutating || mineTwelfths < TWELFTHS_PER_UNIT} onPress={() => { void setTwelfths(item.id, Math.max(0, mineTwelfths - TWELFTHS_PER_UNIT)); }} style={styles.step}>
+                            <Text style={styles.stepText}>−</Text>
+                          </Pressable>
+                          <Text style={styles.stepCount}>{mineUnits}</Text>
+                          <Pressable accessibilityRole="button" accessibilityLabel="Claim one" disabled={mutating || remainingTwelfths < TWELFTHS_PER_UNIT} onPress={() => { void setTwelfths(item.id, mineTwelfths + TWELFTHS_PER_UNIT); }} style={styles.step}>
+                            <Text style={styles.stepText}>+</Text>
+                          </Pressable>
+                        </View>
+                      ) : null}
+                      {controls.showSplitToggle && canEdit ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={expandedSplitItemId === item.id ? 'Hide split' : 'Split'}
+                          onPress={() => setExpandedSplitItemId((current) => nextExpandedSplitItem(current, item.id))}
+                          style={styles.splitPill}
+                        >
+                          <Text style={styles.splitPillText}>{expandedSplitItemId === item.id ? 'Hide' : 'Split'}</Text>
+                        </Pressable>
+                      ) : null}
                       <Text style={styles.itemPrice}>{formatPence(item.lineTotalPence)}</Text>
                     </View>
-                    <Text style={styles.splitNote}>{unitsLeftLabel(allocation.remainingTwelfths, item.quantity)}</Text>
-                    {canEdit ? (
-                      <View style={styles.controls}>
-                        <Pressable
-                          accessibilityRole="button"
-                          accessibilityLabel="Release one"
-                          disabled={mutating || mineTwelfths < TWELFTHS_PER_UNIT}
-                          onPress={() => { void setTwelfths(item.id, Math.max(0, mineTwelfths - TWELFTHS_PER_UNIT)); }}
-                          style={styles.step}
-                        >
-                          <Text style={styles.stepText}>−</Text>
-                        </Pressable>
-                        <Text style={styles.stepCount}>{mineUnits}</Text>
-                        <Pressable
-                          accessibilityRole="button"
-                          accessibilityLabel="Claim one"
-                          disabled={mutating || allocation.remainingTwelfths < TWELFTHS_PER_UNIT}
-                          onPress={() => { void setTwelfths(item.id, mineTwelfths + TWELFTHS_PER_UNIT); }}
-                          style={styles.step}
-                        >
-                          <Text style={styles.stepText}>+</Text>
-                        </Pressable>
+                    {controls.showFractionChoices && canEdit ? (
+                      <View style={styles.fractionStrip}>
                         {([2, 3, 4] as const).map((parts) => {
                           const slice = fractionTwelfths(parts);
                           return (
@@ -724,7 +736,7 @@ export default function SharedSplitScreen() {
                               key={parts}
                               accessibilityRole="button"
                               accessibilityLabel={`Split 1 of ${parts}`}
-                              disabled={mutating || allocation.remainingTwelfths < slice}
+                              disabled={mutating || remainingTwelfths < slice}
                               onPress={() => { void setTwelfths(item.id, mineTwelfths + slice); }}
                               style={styles.fraction}
                             >
@@ -732,65 +744,43 @@ export default function SharedSplitScreen() {
                             </Pressable>
                           );
                         })}
-                      </View>
-                    ) : person?.isHost ? (
-                      <Text style={styles.meta}>The host claims their own items.</Text>
-                    ) : null}
-                    {item.claimedBy.length > 0 ? (
-                      <View style={styles.avatars}>
-                        {item.claimedBy.map((entry) => (
-                          <View key={entry.id} style={styles.avatar}>
-                            <Text style={styles.avatarText}>{initials(entry.displayName)}</Text>
-                          </View>
-                        ))}
+                        <Pressable accessibilityRole="button" accessibilityLabel="Clear split" disabled={mutating || mineTwelfths <= 0} onPress={() => { void setTwelfths(item.id, 0); }} style={styles.fraction}>
+                          <Text style={styles.fractionText}>Clear</Text>
+                        </Pressable>
                       </View>
                     ) : null}
-                  </View>
+                  </Pressable>
                 );
               })}
-              {bill.bill.serviceChargePence > 0 ? (
-                <View style={styles.item}>
-                  <View style={styles.itemTop}>
-                    <Text style={styles.itemName}>Service charge</Text>
-                    <Text style={styles.itemPrice}>{formatPence(bill.bill.serviceChargePence)}</Text>
-                  </View>
-                  <Text style={styles.splitNote}>{serviceModeLabel(bill.bill.serviceAssignment, bill.bill.servicePartySize)}</Text>
-                  {bill.bill.viewerIsHost ? (
-                    <View style={styles.controls}>
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel="Fewer people on the service split"
-                        disabled={mutating || tablePartySize(bill) <= 1}
-                        onPress={() => { void setTableSize(tablePartySize(bill) - 1); }}
-                        style={styles.step}
-                      >
-                        <Text style={styles.stepText}>−</Text>
-                      </Pressable>
-                      <Text style={styles.stepCount}>{tablePartySize(bill)}</Text>
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel="More people on the service split"
-                        disabled={mutating || tablePartySize(bill) >= 50}
-                        onPress={() => { void setTableSize(tablePartySize(bill) + 1); }}
-                        style={styles.step}
-                      >
-                        <Text style={styles.stepText}>+</Text>
-                      </Pressable>
-                      <Text style={styles.fractionText}>Split between {tablePartySize(bill)} people</Text>
+              {(() => {
+                const serviceMode = bill.bill.serviceAssignment === 'equal' || bill.bill.serviceAssignment === 'table' ? 'equal' : 'proportional';
+                const serviceControls = serviceControlModel(bill.bill.serviceChargePence, serviceMode);
+                if (!serviceControls.visible) return null;
+                return (
+                  <View style={styles.serviceRow}>
+                    <View style={styles.serviceBody}>
+                      <View style={styles.itemTop}>
+                        <View style={styles.itemCopy}>
+                          <Text style={styles.itemName}>Service charge</Text>
+                          <Text style={styles.each}>{serviceMode === 'equal' ? `Split ${tablePartySize(bill)} ways` : 'Proportional'}</Text>
+                        </View>
+                        <Text style={styles.itemPrice}>{formatPence(bill.bill.serviceChargePence)}</Text>
+                      </View>
+                      {serviceControls.showHeadcountStepper && bill.bill.viewerIsHost ? (
+                        <View style={styles.fractionStrip}>
+                          <Pressable accessibilityRole="button" accessibilityLabel="Fewer people" disabled={mutating || tablePartySize(bill) <= 2} onPress={() => { void setTableSize(tablePartySize(bill) - 1); }} style={styles.step}>
+                            <Text style={styles.stepText}>−</Text>
+                          </Pressable>
+                          <Text style={styles.stepCount}>{tablePartySize(bill)}</Text>
+                          <Pressable accessibilityRole="button" accessibilityLabel="More people" disabled={mutating || tablePartySize(bill) >= 50} onPress={() => { void setTableSize(tablePartySize(bill) + 1); }} style={styles.step}>
+                            <Text style={styles.stepText}>+</Text>
+                          </Pressable>
+                        </View>
+                      ) : null}
                     </View>
-                  ) : null}
-                  {bill.bill.serviceAssignment === 'claim' && (!person?.isHost || bill.bill.viewerIsHost) ? (
-                    <Pressable
-                      accessibilityRole="button"
-                      disabled={mutating || !participantId || bill.bill.serviceClaimedBy === participantId}
-                      onPress={() => { void claimService(); }}
-                      style={styles.fraction}
-                    >
-                      <Text style={styles.fractionText}>{bill.bill.serviceClaimedBy === participantId ? 'Service claimed' : 'Claim service'}</Text>
-                    </Pressable>
-                  ) : null}
-                </View>
-              ) : null}
+                  </View>
+                );
+              })()}
             </View>
 
             <View style={styles.settle}>
@@ -805,7 +795,7 @@ export default function SharedSplitScreen() {
                     />
                   ) : null}
                   <Row label="Your total to pay" value={formatPence(myShare)} strong />
-                  {bill.bill.vatPence > 0 && !vatCaption ? <Text style={styles.meta}>UK VAT included in item prices</Text> : null}
+                  {vatLine ? null : <Text style={styles.meta}>UK VAT-inclusive</Text>}
                   {person.isHost ? (
                     hostMode === 'settled' ? (
                       <View style={styles.paidCard}>
@@ -1134,15 +1124,16 @@ const styles = StyleSheet.create({
     borderColor: '#1E2230',
     overflow: 'hidden',
   },
-  item: { paddingHorizontal: 14, paddingVertical: 14, gap: 8 },
+  item: { paddingHorizontal: 14, paddingVertical: 10, minHeight: 52, gap: 6, borderBottomWidth: 1, borderBottomColor: 'rgba(255,255,255,0.07)' },
   itemMine: { backgroundColor: 'rgba(129, 140, 248, 0.08)' },
   itemTop: { flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12 },
   itemNameRow: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8 },
-  itemName: { color: '#FAFAFA', fontSize: 16, lineHeight: 21, fontWeight: '600' },
+  itemName: { color: '#FAFAFA', fontSize: 15, lineHeight: 18, fontWeight: '600' },
   itemCopy: { flex: 1, minWidth: 0 },
-  each: { marginTop: 2, color: '#A1A1AA', fontSize: 12, fontVariant: ['tabular-nums'] },
+  each: { marginTop: 1, color: '#A1A1AA', fontSize: 11, fontVariant: ['tabular-nums'] },
   controls: { flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
-  step: { width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center', borderWidth: StyleSheet.hairlineWidth, borderColor: '#1E2230' },
+  stepper: { height: 28, minWidth: 80, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  step: { width: 22, height: 22, alignItems: 'center', justifyContent: 'center' },
   stepText: { color: '#FAFAFA', fontSize: 18, fontWeight: '600' },
   stepCount: { minWidth: 20, textAlign: 'center', color: '#FAFAFA', fontSize: 16, fontWeight: '700', fontVariant: ['tabular-nums'] },
   fraction: { minHeight: 36, paddingHorizontal: 12, borderRadius: 18, alignItems: 'center', justifyContent: 'center', borderWidth: StyleSheet.hairlineWidth, borderColor: '#1E2230' },
@@ -1155,11 +1146,17 @@ const styles = StyleSheet.create({
   itemPrice: { color: '#FAFAFA', fontSize: 16, fontWeight: '700', fontVariant: ['tabular-nums'] },
   qty: { borderRadius: 999, backgroundColor: '#141722', paddingHorizontal: 7, paddingVertical: 3 },
   qtyText: { color: '#A1A1AA', fontSize: 12, fontWeight: '700' },
-  avatars: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  avatars: { flexDirection: 'row', alignItems: 'center' },
+  avatarOverlap: { marginLeft: -4 },
+  splitPill: { height: 26, paddingHorizontal: 8, borderRadius: 13, alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: 'rgba(255,255,255,0.12)' },
+  splitPillText: { color: '#FAFAFA', fontSize: 12, fontWeight: '700' },
+  fractionStrip: { height: 34, flexDirection: 'row', alignItems: 'center', gap: 6 },
+  serviceRow: { minHeight: 48, paddingHorizontal: 14, paddingVertical: 8 },
+  serviceBody: { gap: 6 },
   avatar: {
-    width: 24,
-    height: 24,
-    borderRadius: 12,
+    width: 22,
+    height: 22,
+    borderRadius: 11,
     backgroundColor: '#1E2230',
     alignItems: 'center',
     justifyContent: 'center',

@@ -16,6 +16,7 @@ import { reportClassifiedError } from '@/utils/sentry';
 import { isReceiptBalanceSettled } from '@/utils/homeBalances';
 import { toMinorUnits } from '@/utils/money';
 import type { ShareSeat } from '@/utils/splitRoster';
+import { parseLedgerSummary, type CanonicalLedgerSummary } from '@/utils/canonicalLedger';
 import { assertReceiptImagePath } from '@/utils/receiptImage';
 import {
   buildReceiptHistoryKeysetFilter,
@@ -281,6 +282,22 @@ export class ReceiptService {
       const outcome = claimOutcomeFromThrown(caught);
       reportClaimOutcome(outcome, reportClassifiedError, meta);
       return outcome;
+    }
+  }
+
+  async fetchLedgerSummary(receiptId: string, shareToken?: string | null): Promise<CanonicalLedgerSummary | null> {
+    try {
+      const id = requireId(receiptId, 'receiptId');
+      const client = requireClient();
+      const token = typeof shareToken === 'string' && shareToken.trim() ? shareToken.trim() : null;
+      const { data, error } = await client.rpc('get_receipt_ledger_summary', {
+        p_receipt_id: id,
+        p_share_token: token,
+      });
+      if (error) return null;
+      return parseLedgerSummary(data);
+    } catch {
+      return null;
     }
   }
 

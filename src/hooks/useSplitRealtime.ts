@@ -48,6 +48,21 @@ export function useSplitRealtime(
             { event: '*', schema: 'public', table: 'receipts', filter: `id=eq.${receiptFilter}` },
             () => scheduler.schedule(),
           );
+          channel.on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'items', filter: `receipt_id=eq.${receiptFilter}` },
+            () => scheduler.schedule(),
+          );
+          channel.on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'bill_item_claims', filter: `bill_id=eq.${receiptFilter}` },
+            () => scheduler.schedule(),
+          );
+          channel.on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'bill_settlements', filter: `bill_id=eq.${receiptFilter}` },
+            () => scheduler.schedule(),
+          );
         },
         onStatus(status) {
           if (status === 'SUBSCRIBED') scheduler.schedule();

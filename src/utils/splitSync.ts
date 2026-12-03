@@ -3,7 +3,7 @@
  * before the latest local tap has finished.
  */
 
-export const SPLIT_SYNC_DEBOUNCE_MS = 200;
+export const SPLIT_SYNC_DEBOUNCE_MS = 150;
 
 export const SPLIT_SYNC_EVENT = 'sync';
 

@@ -25,7 +25,19 @@ import type { Item, Receipt, Split } from '@/types/database.types';
 import { mapErrorToUserMessage, mapSettlementNudgeError } from '@/utils/errorMapper';
 import { logger } from '@/utils/logger';
 import { formatPence, toMinorUnits } from '@/utils/money';
-import { allocateUnitMinor, canSettleBill, vatIncludedCaption } from '@/utils/receiptLedger';
+import {
+  buildCanonicalLedgerSummary,
+  checkDateVisible,
+  formatLedgerDate,
+  hostReviewWarningVisible,
+  HOST_REVIEW_WARNING,
+  ledgerHeroBadge,
+  summaryFromSharedBill,
+  tableChipText,
+  vatCaption,
+  type CanonicalLedgerSummary,
+} from '@/utils/canonicalLedger';
+import { allocateUnitMinor, canSettleBill } from '@/utils/receiptLedger';
 import { parseGBPToPence, penceToPounds } from '@/utils/manualBill';
 import { receiptDiscrepancy } from '@/utils/receiptReconciliation';
 import {
@@ -83,27 +95,28 @@ const LedgerItem = memo(function LedgerItem({
         <View style={styles.itemIdentity}>
           <Text style={styles.quantityText}>{`${Math.max(1, quantity)}×`}</Text>
           <View style={styles.itemNameBlock}>
-            <Text style={styles.itemName} numberOfLines={2}>{item.display_name || item.original_name}</Text>
+            <Text style={styles.itemName} numberOfLines={1} ellipsizeMode="tail">{item.display_name || item.original_name}</Text>
             {quantity > 1 ? (
-              <Text style={styles.eachText}>{`${formatPence(allocateUnitMinor(priceMinor, quantity)[0])} each`}</Text>
+              <Text style={styles.eachText}>{`${formatPence(allocateUnitMinor(priceMinor, quantity)[0] ?? 0)} ea`}</Text>
             ) : null}
           </View>
         </View>
+        {assignees.length > 0 ? (
+          <View style={styles.inlineAvatars}>
+            {assignees.map((person, index) => (
+              <View key={person.id} style={index > 0 ? styles.avatarOverlap : null}>
+                <AvatarBadge
+                  name={person.name}
+                  userId={person.id}
+                  size={22}
+                  active={person.id === activeMemberId}
+                />
+              </View>
+            ))}
+          </View>
+        ) : null}
         <MoneyText amountMinor={priceMinor} size="md" color={theme.colors.textPrimary} />
       </View>
-      {assignees.length > 0 ? (
-        <View style={styles.assigneeRow}>
-          {assignees.map((person) => (
-            <AvatarBadge
-              key={person.id}
-              name={person.name}
-              userId={person.id}
-              size={20}
-              active={person.id === activeMemberId}
-            />
-          ))}
-        </View>
-      ) : null}
     </Pressable>
   );
 });
@@ -153,6 +166,7 @@ export default function ReceiptLedgerScreen() {
   const [refreshing, setRefreshing] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [footerHeight, setFooterHeight] = useState(160);
+  const [remoteSummary, setRemoteSummary] = useState<CanonicalLedgerSummary | null>(null);
   const [inspectingTotal, setInspectingTotal] = useState(false);
   const viewerGeneration = useRef(0);
   const ledgerAlive = useRef(true);
@@ -261,6 +275,8 @@ export default function ReceiptLedgerScreen() {
         setActiveMemberId(null);
         await loadHostClaims(data.receipt.host_id);
         await loadShare(data.receipt.host_id);
+        const summary = await receiptService.fetchLedgerSummary(id, shareTokenRef.current);
+        if (isCurrent()) setRemoteSummary(summary);
         return;
       }
 
@@ -295,6 +311,8 @@ export default function ReceiptLedgerScreen() {
       }
       await loadHostClaims(data.receipt.host_id);
       await loadShare(data.receipt.host_id);
+      const summary = await receiptService.fetchLedgerSummary(id, shareTokenRef.current);
+      if (isCurrent()) setRemoteSummary(summary);
     } catch {
       if (isCurrent()) logger.error('receipt', { code: 'LEDGER_FAILED' });
     } finally {
@@ -337,6 +355,9 @@ export default function ReceiptLedgerScreen() {
         ]);
         if (!ledgerAlive.current || !mayApplyRemoteSnapshot(syncGate.current, seen)) return;
         if (shared) setSharedOverlay(shared);
+        const summary = await receiptService.fetchLedgerSummary(receiptId, token);
+        if (!ledgerAlive.current || !mayApplyRemoteSnapshot(syncGate.current, seen)) return;
+        setRemoteSummary(summary);
         if (!hostClaims) return;
         setHostDisplayName(hostClaims.hostDisplayName);
         setHostConfirmedAt(hostClaims.hostConfirmedAt);
@@ -354,7 +375,7 @@ export default function ReceiptLedgerScreen() {
   useSplitRealtime(
     shareEnabled ? shareToken : null,
     refreshShared,
-    session?.user.id && receiptData?.receipt.host_id === session.user.id ? receiptId : null,
+    receiptId ?? null,
   );
 
   useEffect(() => {
@@ -663,12 +684,90 @@ export default function ReceiptLedgerScreen() {
     selectedCount: hostPreviewIds.length,
     dirty: previewSelection !== confirmedSelection,
   });
-  const headerSettled = Boolean(receipt.settled_at) || receipt.status === 'settled' || splitLedger.isAllSettled;
+  const archived = Boolean(receipt.settled_at) || receipt.status === 'settled';
   const variancePence = receipt.variance_pence ?? 0;
   const reconciliationStatus = receipt.reconciliation_status ?? null;
-  const needsReview = reconciliationStatus === 'NEEDS_HOST_REVIEW' || variancePence !== 0;
   const servicePence = receipt.service_charge_pence ?? toMinorUnits(Number(receipt.service_charge || 0));
   const discountPence = receipt.discount_pence ?? 0;
+  const claimablePence = receipt.claimable_subtotal_pence ?? Math.max(lineTotalMinor, 0);
+  const grandPence = receipt.grand_total_pence ?? receiptTotalMinor;
+  const localSummary = sharedOverlay
+    ? summaryFromSharedBill({
+      totalPence: sharedOverlay.bill.totalPence || grandPence,
+      servicePence: sharedOverlay.bill.serviceChargePence || servicePence,
+      informationalVatPence: receipt.informational_vat_pence ?? sharedOverlay.bill.informationalVatPence,
+      serviceAssignment: receipt.service_split_mode === 'equal' ? 'equal' : sharedOverlay.bill.serviceAssignment,
+      servicePartySize: receipt.table_headcount ?? sharedOverlay.bill.servicePartySize,
+      explicitSettled: archived,
+      participants: sharedOverlay.participants.map((person) => ({
+        id: person.id,
+        displayName: person.displayName,
+        isHost: person.isHost,
+        isPaid: person.isPaid,
+      })),
+      items: sharedOverlay.items.map((item) => ({
+        id: item.id,
+        quantity: item.quantity,
+        lineTotalPence: item.lineTotalPence,
+        claimedBy: item.claimedBy.map((entry) => ({
+          id: entry.id,
+          claimedTwelfths: entry.claimedTwelfths,
+          isHost: entry.isHost,
+        })),
+      })),
+    })
+    : buildCanonicalLedgerSummary({
+      grandTotalPence: grandPence,
+      claimableSubtotalPence: claimablePence,
+      serviceChargePence: servicePence,
+      discountPence,
+      informationalVatPence: receipt.informational_vat_pence,
+      serviceSplitMode: receipt.service_split_mode === 'equal' ? 'equal' : 'proportional',
+      tableHeadcount: receipt.table_headcount ?? null,
+      explicitSettled: archived,
+      items: items.map((item) => ({
+        id: item.id,
+        lineTotalPence: item.line_total_pence ?? lineMinor(item),
+        splitMode: item.split_mode ?? (item.quantity > 1 ? 'units' : 'single'),
+        totalTicks: item.total_ticks ?? Math.max(1, item.quantity) * 720720,
+        claimedTicks: item.claimed_ticks ?? 0,
+      })),
+      participants: [{ id: hostParticipantId, displayName: hostDisplayName, isHost: true, paid: true }],
+      claims: [],
+    });
+  const summary = remoteSummary ?? localSummary;
+  const headerSettled = archived;
+  const needsReview = hostReviewWarningVisible({
+    variancePence,
+    reconciliationStatus,
+    settled: archived || summary.isFullySettled,
+  });
+  const dateLabel = formatLedgerDate(receipt.scanned_on) ?? formatLedgerDate(receipt.created_at);
+  const showCheckDate = checkDateVisible({
+    scannedOn: receipt.scanned_on,
+    createdAt: receipt.created_at,
+    variancePence,
+    reconciliationStatus,
+    settled: archived || summary.isFullySettled,
+  });
+  const heroBadge = ledgerHeroBadge(summary);
+  const statusPill = needsReview
+    ? getReceiptStatusPill({
+      settled: false,
+      variancePence,
+      reconciliationStatus,
+      remainingPence: summary.unclaimedTotalPence,
+    })
+    : heroBadge.tone === 'settled'
+      ? { tone: 'settled' as const, label: 'All settled' }
+      : heroBadge.tone === 'claimed'
+        ? { tone: 'neutral' as const, label: 'All claimed' }
+        : getReceiptStatusPill({
+          settled: false,
+          variancePence: 0,
+          reconciliationStatus,
+          remainingPence: summary.unclaimedTotalPence,
+        });
   const selectedPence = hostPreviewIds.reduce((sum, itemId) => {
     const item = items.find((row) => row.id === itemId);
     return sum + (item ? lineMinor(item) : 0);
@@ -678,12 +777,6 @@ export default function ReceiptLedgerScreen() {
     discountPence,
     claimablePence: Math.max(lineTotalMinor, 0),
     selectedPence,
-  });
-  const statusPill = getReceiptStatusPill({
-    settled: headerSettled,
-    variancePence,
-    reconciliationStatus,
-    remainingPence: splitLedger.remainingToSplitPence,
   });
   const footerState = getReceiptFooterState({
     settled: headerSettled,
@@ -696,9 +789,14 @@ export default function ReceiptLedgerScreen() {
     needsReview,
   });
   const showHeroShare = !needsReview && !headerSettled && !footerState.buttons.some((button) => button.id === 'share');
-  const tableHeadcount = typeof receipt.table_headcount === 'number' && receipt.table_headcount >= 1 ? receipt.table_headcount : 2;
   const serviceSplitMode = receipt.service_split_mode === 'equal' ? 'equal' : 'proportional';
-  const showTableChip = items.some((item) => item.split_mode === 'table_shared') || serviceSplitMode === 'equal';
+  const tableHeadcount = typeof receipt.table_headcount === 'number' && receipt.table_headcount >= 1 ? receipt.table_headcount : 0;
+  const tableLabel = tableChipText({
+    serviceSplitMode,
+    hasTableSharedItem: items.some((item) => item.split_mode === 'table_shared'),
+    tableHeadcount: receipt.table_headcount ?? null,
+    participantCount: Math.max(liveParticipants.length, members.length, 1),
+  });
   const breakdownRows = getBreakdownRows({
     subtotalPence: toMinorUnits(Number(receipt.subtotal || 0)),
     taxPence: toMinorUnits(Number(receipt.tax_amount || 0)),
@@ -708,7 +806,10 @@ export default function ReceiptLedgerScreen() {
     totalPence: receiptTotalMinor,
   });
   const payerName = publicHostLabel(hostDisplayName);
-  const claimedProgress = splitLedger.itemsTotal === 0 ? 0 : Math.round((splitLedger.itemsClaimed / splitLedger.itemsTotal) * 100);
+  const claimedProgress = summary.claimableItemsCount === 0
+    ? 0
+    : Math.round((summary.fullyClaimedItemsCount / summary.claimableItemsCount) * 100);
+  const vatLine = vatCaption(summary.vatPence, summary.grandTotalPence);
 
   async function refreshSubtotal(nextItems: Item[]) {
     const nextMinor = nextItems.reduce((sum, item) => sum + lineMinor(item), 0);
@@ -865,7 +966,7 @@ export default function ReceiptLedgerScreen() {
           </Pressable>
           <View style={styles.headerCenter}>
             <Text style={styles.headerTitle} numberOfLines={1}>{merchantName}</Text>
-            {receipt.date_confidence === 'PARTIAL_OCCLUDED' ? (
+            {showCheckDate ? (
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="Check date"
@@ -874,11 +975,9 @@ export default function ReceiptLedgerScreen() {
                 <Text style={styles.checkDate}>Check date</Text>
               </Pressable>
             ) : (
-              <Text style={styles.headerDate} numberOfLines={1}>
-                {receipt.date_confidence === 'FULL' && receipt.scanned_on ? formatIsoDate(receipt.scanned_on) : receiptDate}
-              </Text>
+              <Text style={styles.headerDate} numberOfLines={1}>{dateLabel ?? receiptDate}</Text>
             )}
-            {headerSettled ? <Text style={styles.readOnly}>Settled · read only</Text> : null}
+            {archived ? <Text style={styles.readOnly}>Settled · read only</Text> : null}
           </View>
           <Pressable
             accessibilityRole="button"
@@ -909,9 +1008,9 @@ export default function ReceiptLedgerScreen() {
       >
         <View style={styles.heroCard}>
           <Text style={styles.heroMeta}>{`Total ${formatPence(receiptTotalMinor)} · Paid by ${payerName}`}</Text>
-          {showTableChip ? <Text style={styles.tableChip}>{`Table of ${Math.max(tableHeadcount, 2)}`}</Text> : null}
+          {tableLabel ? <Text style={styles.tableChip}>{tableLabel}</Text> : null}
           <View style={styles.heroFigureRow}>
-            <Text style={styles.heroFigure}>{heroRemainingLabel(headerSettled ? 0 : splitLedger.remainingToSplitPence)}</Text>
+            <Text style={styles.heroFigure}>{heroRemainingLabel(summary.isFullySettled ? 0 : summary.unclaimedTotalPence)}</Text>
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={statusPill.label}
@@ -938,8 +1037,8 @@ export default function ReceiptLedgerScreen() {
             <View style={[styles.progressFillWide, { width: `${headerSettled ? 100 : claimedProgress}%` }]} />
           </View>
           <View style={styles.progressMetaRow}>
-            <Text style={styles.progressMeta}>{`${splitLedger.itemsClaimed} of ${splitLedger.itemsTotal} items claimed`}</Text>
-            <Text style={styles.progressMeta}>{`${formatPence(splitLedger.remainingOwedToHostPence)} owed to ${payerName}`}</Text>
+            <Text style={styles.progressMeta}>{`${summary.fullyClaimedItemsCount} of ${summary.claimableItemsCount} items claimed`}</Text>
+            <Text style={styles.progressMeta}>{`${formatPence(summary.owedToHostPence)} owed to ${payerName}`}</Text>
           </View>
           {showHeroShare ? (
             <Pressable accessibilityRole="button" accessibilityLabel="Share split link" disabled={sharing} onPress={() => { void shareSplit(); }} style={styles.heroShare}>
@@ -949,7 +1048,7 @@ export default function ReceiptLedgerScreen() {
         </View>
         {needsReview ? (
           <Pressable accessibilityRole="button" accessibilityLabel="Inspect bill total" onPress={() => setInspectingTotal(true)} style={styles.reviewBanner}>
-            <Text style={styles.reviewBannerText}>Totals need a host check before this bill is shared.</Text>
+            <Text style={styles.reviewBannerText}>{HOST_REVIEW_WARNING}</Text>
           </Pressable>
         ) : null}
         {shareError ? <Text style={styles.errorText}>{shareError}</Text> : null}
@@ -1127,11 +1226,9 @@ export default function ReceiptLedgerScreen() {
             </View>
           ))}
           <Text style={styles.breakdownCaption}>{breakdownCaption(reconciliationStatus)}</Text>
-          {vatIncludedCaption(receipt.informational_vat_pence ?? 0, receipt.tax_amount ? toMinorUnits(Number(receipt.tax_amount)) : 0) ? (
-            <Text style={styles.vatCaption}>
-              {vatIncludedCaption(receipt.informational_vat_pence ?? 0, toMinorUnits(Number(receipt.tax_amount || 0)))}
-            </Text>
-          ) : null}
+          {vatLine ? <Text style={styles.vatCaption}>{vatLine}</Text> : (
+            <Text style={styles.breakdownCaption}>UK VAT-inclusive</Text>
+          )}
         </View>
       </ScrollView>
 
@@ -1206,7 +1303,7 @@ export default function ReceiptLedgerScreen() {
                     accessibilityRole="button"
                     accessibilityState={{ selected, disabled: !enabled }}
                     disabled={!enabled}
-                    onPress={() => { void saveTableSettings(tableHeadcount, mode); }}
+                    onPress={() => { void saveTableSettings(tableHeadcount >= 2 ? tableHeadcount : Math.max(2, members.length), mode); }}
                     style={[styles.modePill, selected && enabled && styles.modePillOn, !enabled && styles.modePillOff]}
                   >
                     <Text style={[styles.modeText, selected && enabled && styles.modeTextOn]}>{mode === 'equal' ? 'Equal' : 'Proportional'}</Text>
@@ -1320,17 +1417,6 @@ export default function ReceiptLedgerScreen() {
   );
 }
 
-function formatIsoDate(iso: string): string {
-  const [year, month, day] = iso.split('-').map((part) => Number(part));
-  if (!year || !month || !day) return iso;
-  return new Date(Date.UTC(year, month - 1, day)).toLocaleDateString('en-GB', {
-    day: 'numeric',
-    month: 'short',
-    year: 'numeric',
-    timeZone: 'UTC',
-  });
-}
-
 function preferredMemberId(receipt: Receipt, roster: GroupMemberProfile[]) {
   const preferred = receipt.paid_by ?? receipt.host_id;
   if (roster.some((member) => member.userId === preferred)) return preferred;
@@ -1368,7 +1454,7 @@ const styles = StyleSheet.create({
   checkDate: { marginTop: 1, fontSize: 12, lineHeight: 16, color: theme.colors.warning, fontWeight: '700' },
   readOnly: { marginTop: 2, fontSize: 11, lineHeight: 14, color: theme.colors.textMuted, fontWeight: '600' },
   itemNameBlock: { flex: 1, minWidth: 0 },
-  eachText: { marginTop: 2, color: theme.colors.textMuted, fontSize: 12, fontVariant: ['tabular-nums'] },
+  eachText: { marginTop: 1, color: theme.colors.textSecondary, fontSize: 11, lineHeight: 14, fontVariant: ['tabular-nums'] },
   serviceRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 16, paddingVertical: 14 },
   serviceAmount: { color: theme.colors.textPrimary, fontSize: 15, fontWeight: '700', fontVariant: ['tabular-nums'] },
   vatCaption: { color: theme.colors.textMuted, fontSize: 12, paddingHorizontal: 16, paddingBottom: 14 },
@@ -1612,8 +1698,8 @@ const styles = StyleSheet.create({
     marginHorizontal: 16,
     marginTop: 12,
   },
-  itemDivider: { height: StyleSheet.hairlineWidth, marginLeft: 14, backgroundColor: theme.colors.border },
-  itemRow: { paddingHorizontal: 14, paddingVertical: 14 },
+  itemDivider: { height: 1, marginLeft: 14, backgroundColor: 'rgba(255,255,255,0.07)' },
+  itemRow: { paddingHorizontal: 14, paddingVertical: 10, minHeight: 46 },
   itemRowPressed: { backgroundColor: theme.colors.surfaceElevated },
   itemRowSelected: { backgroundColor: theme.colors.accentSubtle },
   itemTop: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 },
@@ -1625,8 +1711,9 @@ const styles = StyleSheet.create({
     borderRadius: 6,
   },
   quantityText: { ...theme.typography.micro, color: theme.colors.textSecondary },
-  itemName: { flexShrink: 1, fontSize: 15, lineHeight: 20, fontWeight: '500', color: theme.colors.textPrimary },
-  assigneeRow: { marginTop: 8, flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
+  itemName: { flexShrink: 1, fontSize: 15, lineHeight: 18, fontWeight: '600', color: theme.colors.textPrimary },
+  inlineAvatars: { flexDirection: 'row', alignItems: 'center' },
+  avatarOverlap: { marginLeft: -4 },
   footerDivider: { height: 1, backgroundColor: 'rgba(255, 255, 255, 0.10)' },
   footer: { padding: 14, gap: 8 },
   totalRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
@@ -1707,11 +1794,11 @@ const styles = StyleSheet.create({
   settingsButton: { width: 36, height: 36, alignItems: 'center', justifyContent: 'center' },
   heroCard: {
     marginHorizontal: 16,
-    marginBottom: 16,
+    marginBottom: 12,
     padding: 16,
     borderRadius: 18,
     backgroundColor: theme.colors.surface,
-    gap: 12,
+    gap: 8,
   },
   heroMeta: { color: theme.colors.textSecondary, fontSize: 13, fontWeight: '600', fontVariant: ['tabular-nums'] },
   tableChip: {

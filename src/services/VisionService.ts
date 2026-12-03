@@ -58,6 +58,14 @@ export type ReceiptScanErrorCode =
 
 const FILE_URI = /^(file|content|ph|assets-library):/i;
 
+let scanPhaseMs = { ocrMs: 0, reconcileMs: 0 };
+
+export function consumeScanPhaseMs(): { ocrMs: number; reconcileMs: number } {
+  const snapshot = scanPhaseMs;
+  scanPhaseMs = { ocrMs: 0, reconcileMs: 0 };
+  return snapshot;
+}
+
 export class ReceiptScanError extends Error {
   readonly code: ReceiptScanErrorCode;
   readonly retryAfterSeconds: number | null;
@@ -85,14 +93,18 @@ export const VisionService = {
 
     const image = prepareImage(base64);
     const signal = options?.signal;
+    const ocrStarted = Date.now();
     const first = await invokeScan(image, null, signal);
+    scanPhaseMs = { ocrMs: Date.now() - ocrStarted, reconcileMs: 0 };
     let receipt = normalizeReceipt(first?.receipt, extractionOf(first));
     if (!receipt) {
       throw new ReceiptScanError('UPSTREAM_ERROR', 'Could not read the line items. Please try again.');
     }
     if (receipt.variancePence !== 0) {
       try {
+        const retryStarted = Date.now();
         const second = await invokeScan(image, receipt.variancePence, signal);
+        scanPhaseMs = { ...scanPhaseMs, reconcileMs: Date.now() - retryStarted };
         const retried = normalizeReceipt(second?.receipt, extractionOf(second));
         if (retried) receipt = retried;
         else receipt = markNeedsHostReview(receipt);

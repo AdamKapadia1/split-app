@@ -6,7 +6,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { NightScreen } from '@/components/night-screen';
 import { theme } from '@/theme/theme';
-import { mediumHaptic, successHaptic, tickHaptic } from '@/lib/haptics';
+import { mediumHaptic, pulseHaptic, successHaptic, tickHaptic } from '@/lib/haptics';
 import { useSplitRealtime } from '@/hooks/useSplitRealtime';
 import { billShareService } from '@/services/BillShareService';
 import { groupService, type GroupMemberProfile } from '@/services/GroupService';
@@ -14,6 +14,7 @@ import { receiptService } from '@/services/ReceiptService';
 import type { BillItemClaim, Item, Receipt } from '@/types/database.types';
 import { claimScreenMessage, createClaimIdempotencyKey } from '@/utils/claimOutcome';
 import { mapErrorToUserMessage } from '@/utils/errorMapper';
+import { itemControlModel, nextExpandedSplitItem, serviceControlModel } from '@/utils/compactSplitControls';
 import { TICKS_PER_UNIT, ticksForFraction } from '@/utils/ledgerMath';
 import { allocateByItems, extrasMinor, formatPence, toMinorUnits } from '@/utils/money';
 import { canSettleBill, type ServiceAssignment } from '@/utils/receiptLedger';
@@ -21,7 +22,7 @@ import { participantShareLabel } from '@/utils/receiptViewModel';
 import { footerCanSettle, participantSharePaid, splitFooterCta, splitParticipantTotals } from '@/utils/splitFooter';
 import { itemLinePence, itemSplitMode, itemTotalTicks, remainingCapacityLabel, unitStepperLabel } from '@/utils/splitAssignment';
 import { claimGuestsFromClaims, mergeSplitRoster, serviceSeatFor, type ShareSeat, type SplitPerson } from '@/utils/splitRoster';
-import { hamiltonSeatShares, initialServiceSelection, tablePartySizeOnSelect } from '@/utils/tableService';
+import { initialServiceSelection, tablePartySizeOnSelect } from '@/utils/tableService';
 
 const COLORS = [theme.colors.accent, '#C084FC', '#22D3EE', theme.colors.positive, '#F472B6', theme.colors.warning];
 
@@ -78,6 +79,7 @@ export default function SplitScreen() {
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
   const [pendingItemId, setPendingItemId] = useState<string | null>(null);
+  const [expandedSplitItemId, setExpandedSplitItemId] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
   const [draftName, setDraftName] = useState('');
   const [footerHeight, setFooterHeight] = useState(240);
@@ -181,7 +183,6 @@ export default function SplitScreen() {
   const displayedParty = serviceMode === 'table'
     ? (servicePartySize ?? tablePartySizeOnSelect(people.length))
     : tablePartySizeOnSelect(people.length);
-  const tableActive = serviceMode === 'table';
   const serviceSeats = useMemo(
     () => people.map((person) => serviceSeatFor(person, receipt?.host_id ?? null)),
     [people, receipt?.host_id],
@@ -421,6 +422,8 @@ export default function SplitScreen() {
     saveService('table', next, null);
   }
   const serviceMinor = receipt.service_charge_pence ?? toMinorUnits(Number(receipt.service_charge || 0));
+  const serviceIsEqual = serviceMode === 'equal' || serviceMode === 'table';
+  const serviceControls = serviceControlModel(serviceMinor, serviceIsEqual ? 'equal' : 'proportional');
   const selectedShare = selected ? ledger.totals[selected.key] : null;
   const selectedItemsMinor = selectedShare?.itemsMinor ?? 0;
   const selectedServiceMinor = selectedShare?.serviceMinor ?? 0;
@@ -586,78 +589,84 @@ export default function SplitScreen() {
               selected={selected}
               pending={pendingItemId === item.id}
               showDivider={index > 0}
+              expanded={expandedSplitItemId === item.id}
+              onToggleSplit={() => setExpandedSplitItemId((current) => nextExpandedSplitItem(current, item.id))}
               onClaim={(ticks) => {
-                mediumHaptic();
+                pulseHaptic();
                 void claimTicks(item, ticks);
               }}
               onRelease={() => {
-                mediumHaptic();
+                pulseHaptic();
                 void releaseLatest(item);
               }}
             />
           ))}
         </View>
-        {serviceMinor > 0 ? (
+        {serviceControls.visible ? (
           <View style={styles.serviceCard}>
             <View style={styles.serviceTop}>
-              <Text style={styles.itemName}>Service charge</Text>
-              <Text style={styles.itemPrice}>{formatPence(serviceMinor)}</Text>
+              <View style={styles.serviceCopy}>
+                <Text style={styles.itemName}>Service charge</Text>
+                <Text style={styles.serviceSubtitle}>
+                  {serviceControls.subtitle === 'Equal'
+                    ? `Split ${displayedParty} ways · ${formatPence(equalSharePence(serviceMinor, displayedParty))} ea`
+                    : 'Proportional'}
+                </Text>
+              </View>
+              <View style={styles.serviceActions}>
+                <View style={styles.segment}>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: !serviceIsEqual }}
+                    onPress={() => saveService('proportional', null, null)}
+                    style={[styles.segmentItem, !serviceIsEqual && styles.segmentOn]}
+                  >
+                    <Text style={[styles.segmentText, !serviceIsEqual && styles.segmentTextOn]}>Prop</Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: serviceIsEqual }}
+                    onPress={() => saveService('table', Math.max(2, displayedParty), null)}
+                    style={[styles.segmentItem, serviceIsEqual && styles.segmentOn]}
+                  >
+                    <Text style={[styles.segmentText, serviceIsEqual && styles.segmentTextOn]}>Equal</Text>
+                  </Pressable>
+                </View>
+                <Text style={styles.itemPrice}>{formatPence(serviceMinor)}</Text>
+              </View>
             </View>
-            <View style={[styles.tableSplit, tableActive && styles.tableSplitOn]}>
-              <Text style={styles.tableSplitLabel}>Split between {displayedParty} people</Text>
-              <View style={styles.tableStepper}>
+            {serviceControls.showHeadcountStepper ? (
+              <View style={styles.serviceAdjust}>
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="Fewer people"
-                  accessibilityState={{ disabled: displayedParty <= 1 }}
-                  disabled={displayedParty <= 1}
+                  accessibilityState={{ disabled: displayedParty <= 2 }}
+                  disabled={displayedParty <= 2}
                   onPress={() => stepTable(-1)}
-                  style={[styles.step, displayedParty <= 1 && styles.controlOff]}
+                  style={[styles.adjustStep, displayedParty <= 2 && styles.controlOff]}
                 >
-                  <Text style={styles.stepText}>−</Text>
+                  <Text style={styles.adjustStepText}>−</Text>
                 </Pressable>
-                <Text style={styles.tableCount}>{displayedParty}</Text>
+                <Text style={styles.adjustCount}>{displayedParty}</Text>
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="More people"
                   accessibilityState={{ disabled: displayedParty >= 50 }}
                   disabled={displayedParty >= 50}
                   onPress={() => stepTable(1)}
-                  style={[styles.step, displayedParty >= 50 && styles.controlOff]}
+                  style={[styles.adjustStep, displayedParty >= 50 && styles.controlOff]}
                 >
-                  <Text style={styles.stepText}>+</Text>
+                  <Text style={styles.adjustStepText}>+</Text>
                 </Pressable>
               </View>
-              <Text style={styles.tableHint}>{tableHint(serviceMinor, displayedParty)}</Text>
-            </View>
-            <View style={styles.modeRow}>
-              {(['proportional', 'claim'] as const).map((mode) => {
-                const selectedMode = serviceMode === mode;
-                return (
-                  <Pressable
-                    key={mode}
-                    accessibilityRole="button"
-                    accessibilityState={{ selected: selectedMode }}
-                    onPress={() => {
-                      const claimKey = mode === 'claim' ? (selected?.key ?? serviceClaimKey) : null;
-                      saveService(mode, null, claimKey);
-                    }}
-                    style={[styles.modePill, selectedMode && styles.modePillOn]}
-                  >
-                    <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.75} style={[styles.modeText, selectedMode && styles.modeTextOn]}>
-                      {mode === 'proportional' ? 'Proportional' : 'Claim'}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
+            ) : null}
           </View>
         ) : null}
       </ScrollView>
 
       <View
         onLayout={(event) => setFooterHeight(event.nativeEvent.layout.height)}
-        style={[styles.footer, { paddingBottom: Math.max(insets.bottom, 12) }]}
+        style={[styles.footer, { paddingBottom: Math.max(insets.bottom, 8) }]}
       >
         <View style={styles.footerTotals}>
           <View style={styles.footerCol}>
@@ -766,6 +775,8 @@ function ItemRow({
   selected,
   pending,
   showDivider,
+  expanded,
+  onToggleSplit,
   onClaim,
   onRelease,
 }: {
@@ -774,86 +785,88 @@ function ItemRow({
   selected: Participant | null;
   pending: boolean;
   showDivider: boolean;
+  expanded: boolean;
+  onToggleSplit: () => void;
   onClaim: (ticks: number) => void;
   onRelease: () => void;
 }) {
   const mode = itemSplitMode(item);
+  const controls = itemControlModel({ splitMode: mode, quantity: item.quantity, expanded });
   const totalTicks = itemTotalTicks(item);
   const claimedTicks = Math.max(0, item.claimed_ticks ?? 0);
   const mine = selected ? claims.filter((claim) => claim.bill_item_id === item.id && claimKey(claim) === selected.key) : [];
   const mineTicks = mine.reduce((sum, claim) => sum + claim.claimed_ticks, 0);
   const remaining = Math.max(0, totalTicks - claimedTicks);
-  const capacity = remainingCapacityLabel({
-    mode,
-    totalTicks,
-    claimedTicks,
-    quantity: item.quantity,
-    claimantName: remaining === 0 ? latestClaimant(claims, item.id) : null,
-  });
+  const names = claimantNames(claims, item.id);
+  const status = compactStatus(mode, totalTicks, claimedTicks, item.quantity, names);
   const busy = pending;
   const releaseDisabled = busy || mineTicks <= 0;
   const claimOneDisabled = busy || remaining < TICKS_PER_UNIT;
-  const claimDisabled = busy || (mineTicks === 0 && remaining <= 0);
+  const mineActive = mineTicks > 0;
+
+  function onRow() {
+    if (!selected || busy || controls.kind === 'complimentary') return;
+    if (controls.kind === 'units') {
+      if (mineTicks > 0) onRelease();
+      else if (remaining >= TICKS_PER_UNIT) onClaim(TICKS_PER_UNIT);
+      return;
+    }
+    if (mineTicks > 0) onRelease();
+    else if (remaining > 0) onClaim(Math.min(remaining, TICKS_PER_UNIT));
+  }
 
   return (
-    <View style={[styles.row, showDivider && styles.rowDivider]}>
+    <Pressable
+      accessibilityRole="button"
+      accessibilityState={{ selected: mineActive, disabled: busy || !selected }}
+      disabled={busy || !selected}
+      onPress={onRow}
+      style={[styles.row, showDivider && styles.rowDivider, mineActive && styles.rowMine]}
+    >
       <View style={styles.rowTop}>
-        <Text style={styles.itemName}>
-          <Text style={styles.itemQty}>{item.quantity}× </Text>
-          {item.display_name || item.original_name}
-        </Text>
-        <Text style={styles.itemPrice}>{formatPence(itemLinePence(item))}</Text>
-      </View>
-      {capacity ? <Text style={styles.capacity}>{capacity}</Text> : null}
-      {mode === 'units' && selected ? (
-        <View style={styles.singleRow}>
-          <View style={styles.stepper}>
-            <Pressable accessibilityRole="button" accessibilityLabel="Release one" accessibilityState={{ disabled: releaseDisabled }} disabled={releaseDisabled} onPress={onRelease} style={[styles.step, releaseDisabled && styles.controlOff]}>
-              <Text style={styles.stepText}>−</Text>
-            </Pressable>
-            <Text style={styles.stepCount}>{unitStepperLabel(mineTicks)}</Text>
+        <View style={styles.itemCopy}>
+          <Text style={styles.itemName} numberOfLines={1} ellipsizeMode="tail">
+            <Text style={styles.itemQty}>{item.quantity}× </Text>
+            {item.display_name || item.original_name}
+          </Text>
+          {status || names.length > 1 ? (
+            <View style={styles.metaLine}>
+              {names.length > 1 ? names.slice(0, 4).map((name, index) => (
+                <View key={`${name}-${index}`} style={[styles.miniAvatar, index > 0 && styles.miniOverlap]}>
+                  <Text style={styles.miniAvatarText}>{initials(name)}</Text>
+                </View>
+              )) : status ? <Text style={styles.capacity} numberOfLines={1}>{status}</Text> : null}
+            </View>
+          ) : null}
+        </View>
+        <View style={styles.rowActions}>
+          {controls.showStepper ? (
+            <View style={styles.stepper}>
+              <Pressable accessibilityRole="button" accessibilityLabel="Release one" accessibilityState={{ disabled: releaseDisabled }} disabled={releaseDisabled} onPress={onRelease} style={[styles.step, releaseDisabled && styles.controlOff]}>
+                <Text style={styles.stepText}>−</Text>
+              </Pressable>
+              <Text style={styles.stepCount}>{unitStepperLabel(mineTicks)}</Text>
+              <Pressable accessibilityRole="button" accessibilityLabel="Claim one" accessibilityState={{ disabled: claimOneDisabled }} disabled={claimOneDisabled} onPress={() => onClaim(TICKS_PER_UNIT)} style={[styles.step, claimOneDisabled && styles.controlOff]}>
+                <Text style={styles.stepText}>+</Text>
+              </Pressable>
+            </View>
+          ) : null}
+          {controls.showSplitToggle ? (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="Claim one"
-              accessibilityState={{ disabled: claimOneDisabled }}
-              disabled={claimOneDisabled}
-              onPress={() => onClaim(TICKS_PER_UNIT)}
-              style={[styles.step, claimOneDisabled && styles.controlOff]}
+              accessibilityLabel={expanded ? 'Hide split' : 'Split'}
+              accessibilityState={{ expanded }}
+              onPress={onToggleSplit}
+              style={[styles.splitPill, expanded && styles.splitPillOn]}
             >
-              <Text style={styles.stepText}>+</Text>
+              <Text style={styles.splitPillText}>{expanded ? 'Hide' : 'Split'}</Text>
             </Pressable>
-          </View>
-          {([2, 3, 4] as const).map((parts) => {
-            const ticks = ticksForFraction(1, parts);
-            const splitDisabled = busy || remaining < ticks;
-            return (
-              <Pressable
-                key={parts}
-                accessibilityRole="button"
-                accessibilityLabel={`Claim 1 of ${parts} of a unit`}
-                accessibilityState={{ disabled: splitDisabled }}
-                disabled={splitDisabled}
-                onPress={() => onClaim(ticks)}
-                style={[styles.splitChip, splitDisabled && styles.controlOff]}
-              >
-                <Text style={styles.splitChipText}>{`1/${parts}`}</Text>
-              </Pressable>
-            );
-          })}
+          ) : null}
+          <Text style={styles.itemPrice}>{formatPence(itemLinePence(item))}</Text>
         </View>
-      ) : null}
-      {mode === 'single' && selected ? (
-        <View style={styles.singleRow}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={mineTicks > 0 ? 'Release claim' : 'Claim item'}
-            accessibilityState={{ disabled: claimDisabled }}
-            disabled={claimDisabled}
-            onPress={() => (mineTicks > 0 ? onRelease() : onClaim(Math.min(remaining, TICKS_PER_UNIT)))}
-            style={[styles.claimButton, claimDisabled && styles.controlOff]}
-          >
-            <Text style={styles.claimButtonText}>{mineTicks > 0 ? 'Release' : 'Claim'}</Text>
-          </Pressable>
+      </View>
+      {controls.showFractionChoices ? (
+        <View style={styles.fractionStrip}>
           {([2, 3, 4] as const).map((parts) => {
             const ticks = ticksForFraction(1, parts);
             const splitDisabled = busy || remaining < ticks;
@@ -865,15 +878,18 @@ function ItemRow({
                 accessibilityState={{ disabled: splitDisabled }}
                 disabled={splitDisabled}
                 onPress={() => onClaim(ticks)}
-                style={[styles.splitChip, splitDisabled && styles.controlOff]}
+                style={[styles.fractionChip, splitDisabled && styles.controlOff]}
               >
-                <Text style={styles.splitChipText}>{`1/${parts}`}</Text>
+                <Text style={styles.fractionChipText}>{`1/${parts}`}</Text>
               </Pressable>
             );
           })}
+          <Pressable accessibilityRole="button" accessibilityLabel="Clear split" disabled={busy || mineTicks <= 0} onPress={onRelease} style={[styles.fractionChip, (busy || mineTicks <= 0) && styles.controlOff]}>
+            <Text style={styles.fractionChipText}>Clear</Text>
+          </Pressable>
         </View>
       ) : null}
-    </View>
+    </Pressable>
   );
 }
 
@@ -882,12 +898,42 @@ function latestClaimant(claims: BillItemClaim[], itemId: string): string | null 
   return rows.length > 0 ? rows[rows.length - 1].claimant_display_name : null;
 }
 
-function tableHint(serviceMinor: number, partySize: number): string {
-  const shares = hamiltonSeatShares(serviceMinor, partySize);
-  const low = Math.min(...shares);
-  const high = Math.max(...shares);
-  const each = low === high ? formatPence(low) : `${formatPence(low)}–${formatPence(high)}`;
-  return `1 of ${partySize} · ${each} each`;
+function claimantNames(claims: BillItemClaim[], itemId: string): string[] {
+  const names: string[] = [];
+  for (const claim of claims) {
+    if (claim.bill_item_id !== itemId) continue;
+    const name = claim.claimant_display_name.trim();
+    if (name && !names.includes(name)) names.push(name);
+  }
+  return names;
+}
+
+function compactStatus(mode: string, totalTicks: number, claimedTicks: number, quantity: number, names: string[]): string | null {
+  if (mode === 'complimentary') return 'Complimentary';
+  if (claimedTicks >= totalTicks && totalTicks > 0) return names[0] ?? latestClaimant([], '') ?? null;
+  if (mode === 'units') {
+    return remainingCapacityLabel({
+      mode: 'units',
+      totalTicks,
+      claimedTicks,
+      quantity,
+      claimantName: names[0] ?? null,
+    });
+  }
+  if (claimedTicks > 0) return names[0] ?? 'Split';
+  return null;
+}
+
+function initials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return '?';
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0] ?? ''}${parts[1][0] ?? ''}`.toUpperCase();
+}
+
+function equalSharePence(total: number, seats: number): number {
+  const count = Math.max(1, Math.trunc(seats));
+  return Math.floor(Math.max(0, Math.trunc(total)) / count);
 }
 
 const styles = StyleSheet.create({
@@ -919,20 +965,19 @@ const styles = StyleSheet.create({
   peopleScroll: { flexGrow: 0, flexShrink: 0 },
   peopleRow: { paddingHorizontal: 16, paddingVertical: 8, gap: 8, alignItems: 'center' },
   person: {
+    height: 44,
     width: 148,
-    minHeight: 56,
-    borderRadius: 16,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
+    borderRadius: 14,
+    paddingHorizontal: 8,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,255,255,0.08)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.07)',
     backgroundColor: theme.colors.surface,
   },
   personOn: { borderColor: theme.colors.accent, backgroundColor: theme.colors.accentSubtle },
-  initial: { width: 32, height: 32, borderRadius: 16, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
+  initial: { width: 26, height: 26, borderRadius: 13, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
   initialText: { fontSize: 12, fontWeight: '700' },
   personCopy: { flex: 1, minWidth: 0 },
   personName: { color: theme.colors.textPrimary, fontSize: 14, fontWeight: '700' },
@@ -951,46 +996,57 @@ const styles = StyleSheet.create({
   listScroll: { flex: 1 },
   list: { paddingHorizontal: 16, paddingTop: 8 },
   card: { borderRadius: 16, backgroundColor: theme.colors.surface, overflow: 'hidden' },
-  row: { paddingHorizontal: 16, paddingVertical: 14, gap: 8 },
-  rowDivider: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: 'rgba(255,255,255,0.08)' },
-  rowTop: { flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12 },
-  itemName: { flex: 1, color: theme.colors.textPrimary, fontSize: 16, fontWeight: '600' },
+  row: { paddingHorizontal: 14, paddingVertical: 10, minHeight: 52, gap: 6 },
+  rowMine: { backgroundColor: 'rgba(129, 140, 248, 0.08)' },
+  rowDivider: { borderTopWidth: 1, borderTopColor: 'rgba(255,255,255,0.07)' },
+  rowTop: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  itemCopy: { flex: 1, paddingRight: 8, minWidth: 0 },
+  itemName: { color: theme.colors.textPrimary, fontSize: 15, lineHeight: 18, fontWeight: '600' },
   itemQty: { color: theme.colors.textSecondary, fontWeight: '600' },
-  itemPrice: { color: theme.colors.textPrimary, fontSize: 16, fontWeight: '700', fontVariant: ['tabular-nums'] },
-  capacity: { color: theme.colors.textSecondary, fontSize: 13 },
-  stepper: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  step: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
+  itemPrice: { color: theme.colors.textPrimary, fontSize: 15, fontWeight: '700', fontVariant: ['tabular-nums'] },
+  metaLine: { marginTop: 2, flexDirection: 'row', alignItems: 'center', minHeight: 16 },
+  capacity: { color: theme.colors.textSecondary, fontSize: 12, lineHeight: 16 },
+  miniAvatar: { width: 20, height: 20, borderRadius: 10, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(255,255,255,0.08)' },
+  miniOverlap: { marginLeft: -4 },
+  miniAvatarText: { color: theme.colors.textPrimary, fontSize: 8, fontWeight: '700' },
+  rowActions: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  stepper: {
+    height: 28,
+    minWidth: 80,
+    flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,255,255,0.08)',
+    justifyContent: 'space-between',
+    paddingHorizontal: 4,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.07)',
   },
+  step: { width: 22, height: 22, alignItems: 'center', justifyContent: 'center' },
   controlOff: { opacity: 0.35 },
-  stepText: { color: theme.colors.textPrimary, fontSize: 20, fontWeight: '600' },
-  stepCount: { minWidth: 24, textAlign: 'center', color: theme.colors.textPrimary, fontSize: 16, fontWeight: '700', fontVariant: ['tabular-nums'] },
-  singleRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
-  claimButton: {
-    minHeight: 36,
-    paddingHorizontal: 14,
-    borderRadius: 18,
+  stepText: { color: theme.colors.textPrimary, fontSize: 16, fontWeight: '600' },
+  stepCount: { minWidth: 16, textAlign: 'center', color: theme.colors.textPrimary, fontSize: 13, fontWeight: '700', fontVariant: ['tabular-nums'] },
+  splitPill: {
+    height: 26,
+    paddingHorizontal: 8,
+    borderRadius: 13,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: theme.colors.accent,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.07)',
   },
-  claimButtonText: { color: theme.colors.accentText, fontSize: 14, fontWeight: '700' },
-  splitChip: {
-    minHeight: 36,
-    paddingHorizontal: 12,
-    borderRadius: 18,
+  splitPillOn: { backgroundColor: theme.colors.accentSubtle, borderColor: theme.colors.accent },
+  splitPillText: { color: theme.colors.textPrimary, fontSize: 12, fontWeight: '700' },
+  fractionStrip: { height: 34, flexDirection: 'row', alignItems: 'center', gap: 6 },
+  fractionChip: {
+    height: 28,
+    paddingHorizontal: 8,
+    borderRadius: 14,
     alignItems: 'center',
     justifyContent: 'center',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,255,255,0.08)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.07)',
   },
-  splitChipText: { color: theme.colors.textPrimary, fontSize: 13, fontWeight: '700', fontVariant: ['tabular-nums'] },
+  fractionChipText: { color: theme.colors.textPrimary, fontSize: 12, fontWeight: '700', fontVariant: ['tabular-nums'] },
   footer: {
     position: 'absolute',
     left: 0,
@@ -998,8 +1054,8 @@ const styles = StyleSheet.create({
     bottom: 0,
     zIndex: 2,
     paddingHorizontal: 16,
-    paddingTop: 12,
-    gap: 10,
+    paddingTop: 10,
+    gap: 8,
     backgroundColor: theme.colors.canvas,
     borderTopWidth: StyleSheet.hairlineWidth,
     borderTopColor: 'rgba(255,255,255,0.08)',
@@ -1021,8 +1077,30 @@ const styles = StyleSheet.create({
   footerLabelAccent: { color: theme.colors.accent, fontSize: 11, fontWeight: '700', letterSpacing: 0.6 },
   footerValue: { color: theme.colors.textPrimary, fontSize: 18, fontWeight: '700', fontVariant: ['tabular-nums'] },
   footerClear: { color: theme.colors.positive },
-  serviceCard: { marginTop: 12, borderRadius: 16, backgroundColor: theme.colors.surface, padding: 16, gap: 12 },
-  serviceTop: { flexDirection: 'row', justifyContent: 'space-between', gap: 12 },
+  serviceCard: {
+    marginTop: 8,
+    minHeight: 48,
+    borderRadius: 16,
+    backgroundColor: theme.colors.surface,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    gap: 8,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.07)',
+  },
+  serviceTop: { minHeight: 28, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
+  serviceCopy: { flex: 1, minWidth: 0 },
+  serviceSubtitle: { marginTop: 2, color: theme.colors.textSecondary, fontSize: 12 },
+  serviceActions: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  segment: { height: 28, flexDirection: 'row', borderRadius: 8, overflow: 'hidden', borderWidth: 1, borderColor: 'rgba(255,255,255,0.07)' },
+  segmentItem: { paddingHorizontal: 8, alignItems: 'center', justifyContent: 'center' },
+  segmentOn: { backgroundColor: theme.colors.accentSubtle },
+  segmentText: { color: theme.colors.textSecondary, fontSize: 12, fontWeight: '700' },
+  segmentTextOn: { color: theme.colors.textPrimary },
+  serviceAdjust: { height: 36, flexDirection: 'row', alignItems: 'center', alignSelf: 'flex-end', gap: 8 },
+  adjustStep: { width: 28, height: 28, borderRadius: 14, alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: 'rgba(255,255,255,0.07)' },
+  adjustStepText: { color: theme.colors.textPrimary, fontSize: 16, fontWeight: '600' },
+  adjustCount: { minWidth: 18, textAlign: 'center', color: theme.colors.textPrimary, fontSize: 15, fontWeight: '700', fontVariant: ['tabular-nums'] },
   modeRow: { flexDirection: 'row', gap: 8 },
   modePill: { flex: 1, minHeight: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center', borderWidth: StyleSheet.hairlineWidth, borderColor: 'rgba(255,255,255,0.08)' },
   modePillOn: { borderColor: theme.colors.accent, backgroundColor: theme.colors.accentSubtle },

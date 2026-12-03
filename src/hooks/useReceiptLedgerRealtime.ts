@@ -9,7 +9,7 @@ import {
   type RealtimeClientLike,
 } from '@/hooks/safeRealtimeChannel';
 
-const DEBOUNCE_MS = 200;
+const DEBOUNCE_MS = 150;
 
 /**
  * Refetches group and home ledgers when a receipt row changes.

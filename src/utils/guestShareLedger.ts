@@ -1,5 +1,5 @@
+import { displayVatPence, vatCaption } from '@/utils/canonicalLedger';
 import { allocateLargestRemainder, splitEquallyDeterministic } from '@/utils/sharedSplitMath';
-import { vatIncludedCaption } from '@/utils/receiptLedger';
 import { tableServiceShares, type TableSeat } from '@/utils/tableService';
 
 /** One unit is 12 twelfths, so 1/2, 1/3, and 1/4 of a unit are 6, 4, and 3. */
@@ -33,14 +33,15 @@ export function guestVatCaption(input: {
   servicePence: number;
   totalPence: number;
 }): string | null {
-  if (input.informationalVatPence > 0) return vatIncludedCaption(input.informationalVatPence, 0);
+  const total = Math.max(0, Math.trunc(input.totalPence));
+  const info = Math.max(0, Math.trunc(input.informationalVatPence));
+  if (info > 0) return vatCaption(displayVatPence(info, total), total);
   const items = Math.max(0, Math.trunc(input.itemsPence));
   const service = Math.max(0, Math.trunc(input.servicePence));
-  const total = Math.max(0, Math.trunc(input.totalPence));
   const vat = Math.max(0, Math.trunc(input.vatPence));
   const inclusive = Math.abs(items + service - total) <= 1;
-  if (inclusive && vat > 0) return vatIncludedCaption(vat, 0);
-  return null;
+  if (!(inclusive && vat > 0)) return null;
+  return vatCaption(displayVatPence(vat, total), total);
 }
 
 export function guestItemAllocation(input: {
