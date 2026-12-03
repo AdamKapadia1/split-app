@@ -26,6 +26,22 @@ export function prepareReceiptSplitRows(splits: readonly ReceiptSplitWrite[]): R
   return [...byUser.values()];
 }
 
+/**
+ * Host, or the person already recorded as paid_by, may replace receipt_splits.
+ * A blank paid_by means the host is the payer. Other group members may not.
+ */
+export function canPersistReceiptSplits(params: {
+  callerUserId: string | null | undefined;
+  receiptHostId: string | null | undefined;
+  receiptPaidBy: string | null | undefined;
+}): boolean {
+  const caller = params.callerUserId?.trim() ?? '';
+  const host = params.receiptHostId?.trim() ?? '';
+  if (!caller || !host) return false;
+  const payer = params.receiptPaidBy?.trim() || host;
+  return caller === host || caller === payer;
+}
+
 /** Post-scan group mirror. Guests stay on bill_item_claims; zero members are omitted. */
 export function groupSplitSaveRows(input: {
   memberIds: readonly string[];

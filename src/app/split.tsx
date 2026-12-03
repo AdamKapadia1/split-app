@@ -18,7 +18,7 @@ import { itemControlModel, nextExpandedSplitItem, serviceControlModel } from '@/
 import { TICKS_PER_UNIT, ticksForFraction } from '@/utils/ledgerMath';
 import { allocateByItems, extrasMinor, formatPence, toMinorUnits } from '@/utils/money';
 import { canSettleBill, type ServiceAssignment } from '@/utils/receiptLedger';
-import { groupSplitSaveRows } from '@/utils/receiptSplitSave';
+import { canPersistReceiptSplits, groupSplitSaveRows } from '@/utils/receiptSplitSave';
 import { participantShareLabel } from '@/utils/receiptViewModel';
 import { assignItemsBalanceCopy, canonicalUnassignedPence, footerCanSettle, participantSharePaid, splitFooterCta, splitParticipantTotals } from '@/utils/splitFooter';
 import { itemLinePence, itemSplitMode, itemTotalTicks, remainingCapacityLabel, unitStepperLabel } from '@/utils/splitAssignment';
@@ -266,6 +266,11 @@ export default function SplitScreen() {
     applyClaims(liveClaims, source);
     await summaryPromise;
     if (!receipt.group_id || !paidById) return;
+    if (!canPersistReceiptSplits({
+      callerUserId: me?.userId,
+      receiptHostId: receipt.host_id,
+      receiptPaidBy: receipt.paid_by,
+    })) return;
     const memberIds = people.flatMap((person) => (person.userId ? [person.userId] : []));
     if (memberIds.length === 0) return;
     const shares = allocateByItems(
