@@ -1,4 +1,5 @@
-import { allocateBillAdjustmentPence } from '@/utils/ledgerMath';
+import type { CanonicalLedgerSummary, CanonicalParticipant } from '@/utils/canonicalLedger';
+import { allocateBillAdjustmentPence, TICKS_PER_UNIT } from '@/utils/ledgerMath';
 import { formatPence } from '@/utils/money';
 
 export type FooterAction = 'confirm' | 'share' | 'assign' | 'confirm-none' | 'done';
@@ -171,6 +172,210 @@ export function selectionAdjustmentPreview(input: {
   if (service > 0 && discount > 0) return `Service and discount ${formatPence(adjustment)}`;
   if (discount > 0 && service === 0) return `Discount ${formatPence(adjustment)}`;
   return `Service ${formatPence(adjustment)}`;
+}
+
+export type ConfirmShareItem = {
+  lineTotalPence: number;
+  totalTicks: number;
+  claimedTicks: number;
+};
+
+export type ReceiptConfirmShare = {
+  totalPence: number;
+  itemsPence: number;
+  servicePence: number;
+  /** `Service £X.XX` from the same share as the confirm total. */
+  subtitle: string | null;
+};
+
+/**
+ * Confirm button and service subtitle for Receipt Detail.
+ * A loaded ledger summary wins. Until it arrives, each line is weighted by
+ * the viewer's claimed ticks, and service follows equal or proportional mode.
+ */
+export function resolveReceiptConfirmShare(input: {
+  ledgerSummary: CanonicalLedgerSummary | null;
+  currentUserId: string | null;
+  viewerIsHost: boolean;
+  serviceSplitMode: 'equal' | 'proportional';
+  servicePence: number;
+  discountPence: number;
+  claimablePence: number;
+  equalPartySize: number | null;
+  /** Host is seat 0. Anyone else uses the next seat so the remainder stays on the last open seat. */
+  seatIndex?: number;
+  items: readonly ConfirmShareItem[];
+}): ReceiptConfirmShare {
+  const fallback = fallbackConfirmShare(input);
+  const person = input.ledgerSummary
+    ? participantForViewer(input.ledgerSummary, input.currentUserId, input.viewerIsHost)
+    : null;
+  if (!person) return fallback;
+  if (person.totalPence > 0 || person.itemsPence > 0 || person.servicePence > 0 || person.discountPence > 0) {
+    return shareFromParticipant(person);
+  }
+  if (fallback.itemsPence > 0 || fallback.servicePence > 0) return fallback;
+  return shareFromParticipant(person);
+}
+
+/** Twelfths of one unit, or one unit when a multi-quantity row has no fraction yet. */
+export function ticksFromSharedClaim(input: {
+  claimedTwelfths: number | null;
+  quantity: number;
+  totalTicks: number;
+}): number {
+  const total = Math.max(1, Math.trunc(input.totalTicks));
+  const quantity = Math.max(1, Math.trunc(input.quantity) || 1);
+  if (input.claimedTwelfths == null) {
+    if (quantity <= 1) return total;
+    return Math.min(total, TICKS_PER_UNIT);
+  }
+  const ticks = Math.trunc((Math.max(0, Math.trunc(input.claimedTwelfths)) * TICKS_PER_UNIT) / 12);
+  return Math.max(0, Math.min(total, ticks));
+}
+
+export function viewerClaimedTicks(input: {
+  quantity: number;
+  totalTicks: number;
+  itemClaimedTicks: number;
+  viewerId: string | null;
+  viewerIsHost: boolean;
+  claimantIds: readonly string[];
+  sharedClaims: readonly { userId: string | null; isHost: boolean; claimedTwelfths: number | null }[];
+  selected: boolean;
+}): number {
+  const total = Math.max(1, Math.trunc(input.totalTicks));
+  const quantity = Math.max(1, Math.trunc(input.quantity) || 1);
+  const mine = input.sharedClaims.filter((person) => (
+    (input.viewerId != null && person.userId === input.viewerId)
+    || (input.viewerIsHost && person.isHost)
+  ));
+  if (mine.length > 0) {
+    return mine.reduce((sum, person) => sum + ticksFromSharedClaim({
+      claimedTwelfths: person.claimedTwelfths,
+      quantity,
+      totalTicks: total,
+    }), 0);
+  }
+  const soleClaimant = input.viewerId != null
+    && input.claimantIds.length === 1
+    && input.claimantIds[0] === input.viewerId
+    && input.itemClaimedTicks > 0;
+  if (soleClaimant) return Math.min(total, Math.trunc(input.itemClaimedTicks));
+  if (!input.selected) return 0;
+  if (quantity <= 1) return total;
+  return Math.min(total, TICKS_PER_UNIT);
+}
+
+/** Integer slice of a line. A partial claim never takes the whole multi-quantity total. */
+export function claimedSlicePence(lineTotalPence: number, totalTicks: number, claimedTicks: number): number {
+  const line = Math.max(0, Math.trunc(lineTotalPence));
+  const total = Math.max(1, Math.trunc(totalTicks));
+  const ticks = Math.max(0, Math.min(total, Math.trunc(claimedTicks)));
+  if (ticks === 0 || line === 0) return 0;
+  if (ticks >= total) return line;
+  return Number((BigInt(line) * BigInt(ticks)) / BigInt(total));
+}
+
+function fallbackConfirmShare(input: {
+  serviceSplitMode: 'equal' | 'proportional';
+  servicePence: number;
+  discountPence: number;
+  claimablePence: number;
+  equalPartySize: number | null;
+  seatIndex?: number;
+  viewerIsHost: boolean;
+  items: readonly ConfirmShareItem[];
+}): ReceiptConfirmShare {
+  const itemsPence = input.items.reduce((sum, item) => (
+    sum + claimedSlicePence(item.lineTotalPence, item.totalTicks, item.claimedTicks)
+  ), 0);
+  const servicePot = Math.max(0, Math.trunc(input.servicePence));
+  const discountPot = Math.max(0, Math.trunc(input.discountPence));
+  let servicePence = 0;
+  let discountPence = 0;
+  if (input.serviceSplitMode === 'equal') {
+    const seats = Math.max(1, Math.trunc(input.equalPartySize ?? 1));
+    const seat = input.viewerIsHost ? 0 : Math.min(1, seats - 1);
+    const index = input.seatIndex ?? seat;
+    servicePence = seatPotShare(servicePot, seats, index);
+    discountPence = seatPotShare(discountPot, seats, index);
+  } else if (itemsPence > 0) {
+    const claimable = Math.max(0, Math.trunc(input.claimablePence));
+    servicePence = proportionalPotShare(servicePot, claimable, itemsPence);
+    discountPence = proportionalPotShare(discountPot, claimable, itemsPence);
+  }
+  return {
+    itemsPence,
+    servicePence,
+    totalPence: Math.max(0, itemsPence + servicePence - discountPence),
+    subtitle: shareSubtitle(servicePence, discountPence),
+  };
+}
+
+function shareFromParticipant(person: CanonicalParticipant): ReceiptConfirmShare {
+  return {
+    itemsPence: person.itemsPence,
+    servicePence: person.servicePence,
+    totalPence: person.totalPence,
+    subtitle: shareSubtitle(person.servicePence, person.discountPence),
+  };
+}
+
+function participantForViewer(
+  summary: CanonicalLedgerSummary,
+  userId: string | null,
+  viewerIsHost: boolean,
+): CanonicalParticipant | null {
+  if (userId) {
+    const byAccount = summary.participants.find((person) => person.userId === userId || person.id === userId);
+    if (byAccount) return byAccount;
+  }
+  if (viewerIsHost) return summary.participants.find((person) => person.isHost) ?? null;
+  return null;
+}
+
+function shareSubtitle(servicePence: number, discountPence: number): string | null {
+  if (servicePence > 0) return `Service ${formatPence(servicePence)}`;
+  if (discountPence > 0) return `Discount ${formatPence(-discountPence)}`;
+  return null;
+}
+
+function seatPotShare(pot: number, seats: number, seatIndex: number): number {
+  if (pot === 0 || seats < 1) return 0;
+  const index = Math.max(0, Math.min(seats - 1, Math.trunc(seatIndex)));
+  let previousWeight = 0;
+  let previousAllocated = 0;
+  let mine = 0;
+  for (let seat = 0; seat < seats; seat += 1) {
+    const part = allocateBillAdjustmentPence({
+      serviceChargePence: pot,
+      discountPence: 0,
+      claimableSubtotalPence: seats,
+      previouslyClaimedSubtotalPence: previousWeight,
+      previouslyAllocatedAdjustmentPence: previousAllocated,
+      newClaimSubtotalPence: 1,
+      serviceSplitMode: 'equal',
+      tableHeadcount: seats,
+    });
+    if (seat === index) mine = part;
+    previousWeight += 1;
+    previousAllocated += part;
+  }
+  return mine;
+}
+
+function proportionalPotShare(pot: number, claimablePence: number, claimedPence: number): number {
+  if (pot === 0 || claimablePence <= 0 || claimedPence <= 0) return 0;
+  return allocateBillAdjustmentPence({
+    serviceChargePence: pot,
+    discountPence: 0,
+    claimableSubtotalPence: claimablePence,
+    previouslyClaimedSubtotalPence: 0,
+    previouslyAllocatedAdjustmentPence: 0,
+    newClaimSubtotalPence: Math.min(claimablePence, claimedPence),
+    serviceSplitMode: 'proportional',
+  });
 }
 
 function openPrimary(shareLinkShared: boolean): FooterButton {

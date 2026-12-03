@@ -97,7 +97,12 @@ function readLoggedError(args: unknown[]): unknown {
 function readTelemetryHints(args: unknown[]) {
   const scope = args.find((arg): arg is string => typeof arg === 'string') ?? 'app';
   const record = args.find((arg): arg is Record<string, unknown> => isPlainRecord(arg));
-  const operation = record && typeof record.operation === 'string' ? record.operation : 'unspecified';
+  const namedOperation = record && typeof record.operation === 'string'
+    ? record.operation
+    : record && typeof record.method === 'string'
+      ? record.method
+      : null;
+  const operation = namedOperation ?? 'unspecified';
   const unauthenticated = record?.unauthenticated === true;
   return { scope, operation, unauthenticated };
 }

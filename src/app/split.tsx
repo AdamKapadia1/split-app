@@ -18,8 +18,9 @@ import { itemControlModel, nextExpandedSplitItem, serviceControlModel } from '@/
 import { TICKS_PER_UNIT, ticksForFraction } from '@/utils/ledgerMath';
 import { allocateByItems, extrasMinor, formatPence, toMinorUnits } from '@/utils/money';
 import { canSettleBill, type ServiceAssignment } from '@/utils/receiptLedger';
+import { groupSplitSaveRows } from '@/utils/receiptSplitSave';
 import { participantShareLabel } from '@/utils/receiptViewModel';
-import { footerCanSettle, participantSharePaid, splitFooterCta, splitParticipantTotals } from '@/utils/splitFooter';
+import { assignItemsBalanceCopy, canonicalUnassignedPence, footerCanSettle, participantSharePaid, splitFooterCta, splitParticipantTotals } from '@/utils/splitFooter';
 import { itemLinePence, itemSplitMode, itemTotalTicks, remainingCapacityLabel, unitStepperLabel } from '@/utils/splitAssignment';
 import { claimGuestsFromClaims, mergeSplitRoster, serviceSeatFor, type ShareSeat, type SplitPerson } from '@/utils/splitRoster';
 import { equalServiceEachLabel, equalSplitWayCount, initialServiceSelection, tablePartySizeOnSelect } from '@/utils/tableService';
@@ -230,8 +231,10 @@ export default function SplitScreen() {
     });
   }, [claims, displayedParty, items, people, receipt, serviceClaimKey, serviceMode, serviceSeats]);
   const settled = Boolean(receipt?.settled_at) || receipt?.status === 'settled';
+  const unassignedMinor = canonicalUnassignedPence(serverSummary?.unclaimedTotalPence, ledger.unassignedMinor);
+  const balanceCopy = assignItemsBalanceCopy(unassignedMinor);
   const cta = useMemo(() => splitFooterCta({
-    unassignedMinor: ledger.unassignedMinor,
+    unassignedMinor,
     settled,
     selectedKey: selected?.key ?? null,
     participants: people.map((person) => {
@@ -248,7 +251,7 @@ export default function SplitScreen() {
         }),
       };
     }),
-  }), [claims, ledger, paidAtTotal, paidById, people, selected?.key, settled]);
+  }), [claims, ledger, paidAtTotal, paidById, people, selected?.key, settled, unassignedMinor]);
 
   useEffect(() => {
     if (!adding) return;
@@ -282,13 +285,7 @@ export default function SplitScreen() {
       await receiptService.saveReceiptSplits(
         receipt.id,
         paidById,
-        memberIds.map((userId) => ({
-          user_id: userId,
-          amount_minor: shares[userId] ?? 0,
-          item_ids: [...new Set(liveClaims.flatMap((claim) => (
-            claim.claimant_user_id === userId && !claim.guest_session_id ? [claim.bill_item_id] : []
-          )))],
-        })),
+        groupSplitSaveRows({ memberIds, shares, claims: liveClaims }),
       );
     } catch {
       setNotice('The claim was saved, but the group split could not be updated.');
@@ -458,8 +455,10 @@ export default function SplitScreen() {
   const selectedItemsMinor = summaryAmount(serverSummary, selected, 'items') ?? selectedShare?.itemsMinor ?? 0;
   const selectedServiceMinor = summaryAmount(serverSummary, selected, 'service') ?? selectedShare?.serviceMinor ?? 0;
   const selectedTotal = summaryAmount(serverSummary, selected, 'total') ?? selectedShare?.totalMinor ?? 0;
-  const unassignedMinor = serverSummary?.unclaimedTotalPence ?? ledger.unassignedMinor;
   const totalLabel = moneyLabel(Number(receipt.total_amount || 0), receipt.currency_code || 'GBP');
+  const assignBalance = cta.action === 'assign';
+  const bannerText = assignBalance ? balanceCopy.banner : cta.hint;
+  const ctaLabel = assignBalance ? balanceCopy.ctaLabel : cta.label;
   const shareLabel = selected ? participantShareLabel({ isCurrentUser: selected.isYou, name: selected.fullName }) : 'YOUR SHARE';
   const isGroup = Boolean(receipt.group_id);
 
@@ -493,10 +492,10 @@ export default function SplitScreen() {
       assignedMinor,
       participants,
     });
-    if (ledger.unassignedMinor !== 0 || !gate.ok || !footerCanSettle(cta, ledger.unassignedMinor)) {
+    if (unassignedMinor !== 0 || !gate.ok || !footerCanSettle(cta, unassignedMinor)) {
       setNotice(
-        ledger.unassignedMinor !== 0
-          ? `Assign the remaining ${formatPence(ledger.unassignedMinor)} before you can settle.`
+        unassignedMinor !== 0
+          ? balanceCopy.banner
           : (gate.reason ?? 'Everyone needs to pay their exact share first.'),
       );
       return;
@@ -542,7 +541,7 @@ export default function SplitScreen() {
     }
     if (cta.action === 'assign') {
       tickHaptic();
-      setNotice(cta.hint ?? `Assign the remaining ${formatPence(ledger.unassignedMinor)} before you can settle.`);
+      setNotice(balanceCopy.banner);
       if (ledger.itemUnassignedMinor > 0) listRef.current?.scrollTo({ y: 0, animated: true });
       else listRef.current?.scrollToEnd({ animated: true });
       return;
@@ -705,18 +704,18 @@ export default function SplitScreen() {
           </View>
           <View style={styles.footerCol}>
             <Text style={styles.footerLabel}>Unassigned</Text>
-            <Text style={[styles.footerValue, unassignedMinor === 0 && styles.footerClear]}>{formatPence(unassignedMinor)}</Text>
+            <Text style={[styles.footerValue, unassignedMinor === 0 && styles.footerClear]}>{balanceCopy.unassignedLabel}</Text>
           </View>
           <Pressable accessibilityRole="button" accessibilityLabel="Your share breakdown" onPress={() => setShareOpen(true)} style={styles.footerCol}>
             <Text style={styles.footerLabelAccent}>{shareLabel}</Text>
             <Text style={styles.footerValueAccent}>{formatPence(selectedTotal)}</Text>
           </Pressable>
         </View>
-        {cta.hint ? <Text style={styles.footerHint}>{cta.hint}</Text> : null}
+        {bannerText ? <Text style={styles.footerHint}>{bannerText}</Text> : null}
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={cta.label}
-          accessibilityHint={cta.hint ?? undefined}
+          accessibilityLabel={ctaLabel}
+          accessibilityHint={bannerText ?? undefined}
           accessibilityState={{ disabled: settling, busy: settling }}
           disabled={settling}
           onPress={onFooterPress}
@@ -725,7 +724,7 @@ export default function SplitScreen() {
           {settling ? (
             <ActivityIndicator color={theme.colors.accentText} />
           ) : (
-            <Text style={styles.footerCtaText} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.8}>{cta.label}</Text>
+            <Text style={styles.footerCtaText} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.8}>{ctaLabel}</Text>
           )}
         </Pressable>
       </View>

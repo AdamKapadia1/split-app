@@ -184,6 +184,39 @@ export function splitFooterCta(input: {
   };
 }
 
+/**
+ * Assign Items shows one unassigned figure. The server ledger wins over the
+ * local estimate so the banner, the UNASSIGNED label, and the button cannot drift by a penny.
+ */
+export function canonicalUnassignedPence(
+  ledgerUnclaimedPence: number | null | undefined,
+  localUnassignedPence: number,
+): number {
+  if (typeof ledgerUnclaimedPence === 'number' && Number.isFinite(ledgerUnclaimedPence)) {
+    return Math.max(0, Math.round(ledgerUnclaimedPence));
+  }
+  return Math.max(0, Math.round(localUnassignedPence));
+}
+
+export function assignItemsBalanceCopy(unassignedMinor: number): {
+  banner: string;
+  unassignedLabel: string;
+  ctaLabel: string;
+} {
+  const amount = Math.max(0, Math.round(unassignedMinor));
+  const cta = splitFooterCta({
+    unassignedMinor: amount,
+    settled: false,
+    selectedKey: null,
+    participants: [],
+  });
+  return {
+    banner: cta.hint ?? `Assign the remaining ${formatPence(amount)} before you can settle.`,
+    unassignedLabel: formatPence(amount),
+    ctaLabel: cta.label,
+  };
+}
+
 /** Full-bill settlement is allowed only from the settle action at a zero unassigned balance. */
 export function footerCanSettle(cta: SplitFooterCta, unassignedMinor: number): boolean {
   return cta.action === 'settle' && cta.enabled && Math.round(unassignedMinor) === 0;

@@ -1,6 +1,7 @@
 import type { PostgrestError } from '@supabase/supabase-js';
 
 import { supabase } from '@/lib/supabase';
+import { reportReceiptServiceFailure } from '@/services/receiptServiceReport';
 import { logger } from '@/utils/logger';
 import { mapErrorToUserMessage } from '@/utils/errorMapper';
 import type { BillItemClaim, Item, Receipt, ReceiptSplit, ReceiptStatus, SetReceiptSettledArgs, Split } from '@/types/database.types';
@@ -17,6 +18,7 @@ import { isReceiptBalanceSettled } from '@/utils/homeBalances';
 import { toMinorUnits } from '@/utils/money';
 import type { ShareSeat } from '@/utils/splitRoster';
 import { parseLedgerSummary, type CanonicalLedgerSummary } from '@/utils/canonicalLedger';
+import { prepareReceiptSplitRows } from '@/utils/receiptSplitSave';
 import { assertReceiptImagePath } from '@/utils/receiptImage';
 import {
   buildReceiptHistoryKeysetFilter,
@@ -432,7 +434,7 @@ export class ReceiptService {
     try {
       const id = requireId(receiptId, 'receiptId');
       const paidBy = requireId(paidByUserId, 'paidByUserId');
-      const payload = splits.map((split, index) => ({
+      const payload = prepareReceiptSplitRows(splits).map((split, index) => ({
         user_id: requireId(split.user_id, `splits[${index}].user_id`),
         amount_minor: requireMinor(split.amount_minor, index),
         item_ids: requireItemIds(split.item_ids, index),
@@ -613,9 +615,9 @@ function requireClient() {
 function logged(method: string, code: ReceiptServiceCode, fallback: string, caught: unknown): ReceiptServiceError {
   const error = caught instanceof ReceiptServiceError ? caught : new ReceiptServiceError(code, fallback, caught instanceof Error ? caught : null);
   const message = mapErrorToUserMessage(error.originalError ?? error, fallback);
-  logger.error('ReceiptService', { method, code: error.code });
-  if (message === error.message) return error;
-  return new ReceiptServiceError(error.code, message, error.originalError);
+  const reported = message === error.message ? error : new ReceiptServiceError(error.code, message, error.originalError);
+  reportReceiptServiceFailure(method, reported);
+  return reported;
 }
 
 function requirePageLimit(limit: number): number {

@@ -46,10 +46,11 @@ import {
   getReceiptFooterState,
   getReceiptStatusPill,
   heroRemainingLabel,
-  selectionAdjustmentPreview,
+  resolveReceiptConfirmShare,
+  viewerClaimedTicks,
 } from '@/utils/receiptViewModel';
 import { createTapId } from '@/utils/notifications';
-import { computeSplitLedger } from '@/utils/settlements';
+import { itemTotalTicks } from '@/utils/splitAssignment';
 import { beginLocalMutation, captureEpoch, createSyncGate, finishLocalMutation, mayApplyRemoteSnapshot } from '@/utils/splitSync';
 
 type LedgerReceipt = Receipt & {
@@ -658,23 +659,6 @@ export default function ReceiptLedgerScreen() {
   const viewerIsHost = session?.user.id === receipt.host_id;
   const hostPreviewIds = viewerIsHost ? [...selectedItemIds] : [];
   const hostParticipantId = sharedOverlay?.participants.find((person) => person.isHost)?.id ?? receipt.host_id;
-  const ledgerClaims = (sharedOverlay?.items ?? []).flatMap((item) => (
-    item.claimedBy.map((person) => ({ itemId: item.id, participantId: person.id }))
-  ));
-  const splitLedger = computeSplitLedger({
-    receiptTotalPence: receiptTotalMinor,
-    items: items.map((item) => ({ id: item.id, pricePence: lineMinor(item) })),
-    claims: ledgerClaims,
-    participants: sharedOverlay
-      ? sharedOverlay.participants.map((person) => ({
-        id: person.id,
-        isHost: person.isHost,
-        paid: person.isPaid && !person.isHost,
-      }))
-      : [{ id: hostParticipantId, isHost: true, paid: false }],
-    hostConfirmed: Boolean(hostConfirmedAt ?? sharedOverlay?.bill.hostConfirmedAt),
-    hostPreviewItemIds: viewerIsHost ? hostPreviewIds : undefined,
-  });
   const confirmedSelection = isGroup
     ? (sharedOverlay?.items ?? []).filter((item) => item.claimedBy.some((person) => person.isHost)).map((item) => item.id).sort().join(',')
     : confirmedItemIds.join(',');
@@ -768,28 +752,53 @@ export default function ReceiptLedgerScreen() {
           reconciliationStatus,
           remainingPence: summary.unclaimedTotalPence,
         });
-  const selectedPence = hostPreviewIds.reduce((sum, itemId) => {
-    const item = items.find((row) => row.id === itemId);
-    return sum + (item ? lineMinor(item) : 0);
-  }, 0);
-  const adjustmentPreview = selectionAdjustmentPreview({
+  const serviceSplitMode = receipt.service_split_mode === 'equal' ? 'equal' : 'proportional';
+  const viewerId = session?.user.id ?? null;
+  const confirmShare = resolveReceiptConfirmShare({
+    ledgerSummary: remoteSummary,
+    currentUserId: viewerId,
+    viewerIsHost,
+    serviceSplitMode,
     servicePence,
     discountPence,
-    claimablePence: Math.max(lineTotalMinor, 0),
-    selectedPence,
+    claimablePence: Math.max(claimablePence, 0),
+    equalPartySize: serviceSplitMode === 'equal'
+      ? (receipt.service_party_size ?? receipt.table_headcount ?? Math.max(liveParticipants.length, members.length, 1))
+      : null,
+    items: items.map((item) => {
+      const totalTicks = itemTotalTicks(item);
+      const shared = sharedOverlay?.items.find((row) => row.id === item.id);
+      return {
+        lineTotalPence: item.line_total_pence ?? lineMinor(item),
+        totalTicks,
+        claimedTicks: viewerClaimedTicks({
+          quantity: Math.max(1, Number(item.quantity) || 1),
+          totalTicks,
+          itemClaimedTicks: item.claimed_ticks ?? 0,
+          viewerId,
+          viewerIsHost,
+          claimantIds: claims[item.id] ?? [],
+          sharedClaims: (shared?.claimedBy ?? []).map((person) => ({
+            userId: person.userId,
+            isHost: person.isHost,
+            claimedTwelfths: person.claimedTwelfths,
+          })),
+          selected: viewerIsHost && selectedItemIds.has(item.id),
+        }),
+      };
+    }),
   });
   const footerState = getReceiptFooterState({
     settled: headerSettled,
     selectedCount: hostPreviewIds.length,
     hasUnconfirmedChanges: viewerIsHost && (hostMode === 'confirm' || hostMode === 'update'),
     shareLinkShared: shareEnabled,
-    confirmAmountLabel: formatPence(hostMode === 'update' ? splitLedger.hostPendingPreviewPence : splitLedger.hostConfirmedPence),
-    adjustmentPreview,
+    confirmAmountLabel: formatPence(confirmShare.totalPence),
+    adjustmentPreview: confirmShare.subtitle,
     viewerIsHost,
     needsReview,
   });
   const showHeroShare = !needsReview && !headerSettled && !footerState.buttons.some((button) => button.id === 'share');
-  const serviceSplitMode = receipt.service_split_mode === 'equal' ? 'equal' : 'proportional';
   const tableHeadcount = typeof receipt.table_headcount === 'number' && receipt.table_headcount >= 1 ? receipt.table_headcount : 0;
   const tableLabel = tableChipText({
     serviceSplitMode,

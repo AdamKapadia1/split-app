@@ -268,7 +268,8 @@ export function setTelemetrySinkForTests(sink: TelemetrySink | null) {
   sinkOverride = sink;
 }
 
-const EXTRA_TAG_KEYS = new Set(['domain', 'rpc_code', 'pg_code', 'bill_item_id', 'requested_ticks', 'remaining_ticks']);
+const EXTRA_TAG_KEYS = new Set(['domain', 'rpc_code', 'pg_code', 'pgCode', 'bill_item_id', 'requested_ticks', 'remaining_ticks']);
+const PG_CODE = /^(?:[0-9A-Z]{5}|PGRST\d{3})$/;
 const EXTRA_TAG_VALUE = /^[A-Za-z0-9_.:-]{1,64}$/;
 
 function allowlistedTags(tags: TelemetryHints['tags']): Record<string, string> {
@@ -343,6 +344,21 @@ function isTimeoutError(error: unknown): boolean {
   return typeof record.message === 'string' && TIMEOUT_TEXT.test(record.message);
 }
 
+/** SQLSTATE or PostgREST code only. Service wrappers such as SAVE_FAILED are not database codes. */
+function readPgCode(error: unknown): string | null {
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  while (current && typeof current === 'object' && !seen.has(current)) {
+    seen.add(current);
+    const record = current as { code?: unknown; pgCode?: unknown; pg_code?: unknown; originalError?: unknown };
+    const named = record.pgCode ?? record.pg_code;
+    if (typeof named === 'string' && PG_CODE.test(named)) return named;
+    if (typeof record.code === 'string' && PG_CODE.test(record.code)) return record.code;
+    current = record.originalError;
+  }
+  return null;
+}
+
 function hintsForTimeout(error: unknown, hints: TelemetryHints): TelemetryHints {
   const operation = typeof hints.operation === 'string' ? hints.operation.trim().toLowerCase() : '';
   if (operation && operation !== 'unspecified') return hints;
@@ -357,7 +373,10 @@ export function reportClassifiedError(error: unknown, hints: TelemetryHints = {}
     const sink = resolveSink();
     if (!sink) return;
 
-    const data = { ...allowlistedData(classified), ...allowlistedTags(hints.tags) };
+    const tags = allowlistedTags(hints.tags);
+    const pgCode = readPgCode(error);
+    if (pgCode && pgCode !== classified.error_code && !tags.pgCode) tags.pgCode = pgCode;
+    const data = { ...allowlistedData(classified), ...tags };
     if (classified.action === 'breadcrumb') {
       sink.addBreadcrumb({ category: 'network', level: 'info', data });
       return;
@@ -371,7 +390,6 @@ export function reportClassifiedError(error: unknown, hints: TelemetryHints = {}
 
     const synthetic = new Error(scrubTelemetryString(classified.syntheticMessage));
     synthetic.name = scrubTelemetryString(classified.error_name);
-    const tags = allowlistedTags(hints.tags);
     sink.withScope((scope) => {
       scope.setTag('scope', data.scope as string);
       scope.setTag('operation', data.operation as string);
