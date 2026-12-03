@@ -1065,11 +1065,15 @@ $$;
 
 
 -- Repair items whose active claims tick past the line. Paid rows stay
--- untouched, including their pence. An explicit twelfth share keeps the ticks
--- that fraction names, unless those explicit ticks alone exceed the ticks the
--- paid rows left behind. Distinct unpaid NULL-fraction people split only the
--- remainder, and a duplicate row for the same person does not get a second
--- share. A second run updates no claim or item rows.
+-- untouched, including their pence. Identity is guest-first, so a host-assigned
+-- guest (host user id plus guest session) stays distinct from the host.
+-- An explicit twelfth share keeps the ticks that fraction names, unless those
+-- explicit ticks alone exceed the ticks the paid rows left behind. Distinct
+-- unpaid NULL-fraction people split only the remainder, and a duplicate row
+-- for the same person does not get a second share. Unpaid pence cover only
+-- the ticks those people still claim inside the remaining capacity, so an
+-- unclaimed fraction stays in left to claim. A second run updates no claim
+-- or item rows.
 DO $repair$
 DECLARE
   v_item record;
@@ -1085,6 +1089,7 @@ DECLARE
   v_rem bigint;
   v_index integer;
   v_unpaid_ticks bigint;
+  v_remaining_pence bigint;
   v_pot bigint;
   v_prev_ticks bigint;
   v_prev_granted bigint;
@@ -1135,7 +1140,7 @@ BEGIN
       INSERT INTO build19_repair_row (claim_id, identity, created_at, explicit_ticks)
       SELECT
         c.id,
-        COALESCE(c.claimant_user_id::text, c.guest_session_id, c.id::text),
+        COALESCE(NULLIF(BTRIM(c.guest_session_id), ''), c.claimant_user_id::text, c.id::text),
         c.created_at,
         CASE
           WHEN share.claimed_twelfths IS NOT NULL
@@ -1169,7 +1174,7 @@ BEGIN
       INSERT INTO build19_repair_row (claim_id, identity, created_at, explicit_ticks)
       SELECT
         c.id,
-        COALESCE(c.claimant_user_id::text, c.guest_session_id, c.id::text),
+        COALESCE(NULLIF(BTRIM(c.guest_session_id), ''), c.claimant_user_id::text, c.id::text),
         c.created_at,
         NULL::bigint
       FROM public.bill_item_claims c
@@ -1282,7 +1287,16 @@ BEGIN
     WHERE is_primary IS TRUE
       AND COALESCE(target_ticks, 0) > 0;
 
-    v_pot := GREATEST(0, v_item.line_total_pence - v_paid_pence);
+    -- Charge the claimed slice of the unpaid pence. Unclaimed ticks stay in left to claim.
+    v_remaining_pence := GREATEST(0::bigint, v_item.line_total_pence - v_paid_pence);
+    v_pot := CASE
+      WHEN v_capacity > 0 AND v_unpaid_ticks > 0 AND v_remaining_pence > 0 THEN
+        FLOOR(
+          (v_remaining_pence::numeric * LEAST(v_unpaid_ticks, v_capacity)::numeric)
+          / v_capacity::numeric
+        )::bigint
+      ELSE 0::bigint
+    END;
     v_prev_ticks := 0;
     v_prev_granted := 0;
     IF v_unpaid_ticks > 0 THEN

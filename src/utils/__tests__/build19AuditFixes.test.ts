@@ -152,6 +152,34 @@ function explicitTicks(twelfths: number): number {
   return Math.trunc((Math.max(twelfths, 0) * TICK) / 12);
 }
 
+/** PostgreSQL BTRIM default: strip the space character from both ends. */
+function btrim(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && value.charCodeAt(start) === 32) start += 1;
+  while (end > start && value.charCodeAt(end - 1) === 32) end -= 1;
+  return value.slice(start, end);
+}
+
+/** Guest-first identity used by the repair pass. */
+function repairClaimantKey(claimantUserId: string | null, guestSessionId: string | null, claimId: string): string {
+  const guest = btrim(guestSessionId ?? '');
+  if (guest !== '') return guest;
+  if (claimantUserId != null && claimantUserId !== '') return claimantUserId;
+  return claimId;
+}
+
+/**
+ * FLOOR(remaining * LEAST(unpaid, capacity) / capacity).
+ * Bigint division matches FLOOR for these non-negative operands, and a
+ * non-positive capacity returns 0 without dividing.
+ */
+function proportionalClaimedPence(remainingPence: number, unpaidTicks: number, capacity: number): number {
+  if (capacity <= 0 || unpaidTicks <= 0 || remainingPence <= 0) return 0;
+  const claimed = Math.min(unpaidTicks, capacity);
+  return Number((BigInt(remainingPence) * BigInt(claimed)) / BigInt(capacity));
+}
+
 /** Mirrors the paid-safe repair in the Build 19 audit migration. */
 function planPaidSafeRepair(totalTicks: number, linePence: number, claims: readonly RepairClaim[]): RepairClaim[] {
   const activeTicks = claims.reduce((sum, claim) => sum + claim.ticks, 0);
@@ -207,7 +235,8 @@ function planPaidSafeRepair(totalTicks: number, linePence: number, claims: reado
     .filter((row) => row.ticks > 0)
     .sort((left, right) => compareText(left.row.claim.identity, right.row.claim.identity) || compareText(left.row.claim.id, right.row.claim.id));
   const unpaidTicks = kept.reduce((sum, row) => sum + row.ticks, 0);
-  const pot = Math.max(0, linePence - paidPence);
+  const remainingPence = Math.max(0, linePence - paidPence);
+  const pot = proportionalClaimedPence(remainingPence, unpaidTicks, capacity);
   const pence = new Map<string, number>();
   if (unpaidTicks > 0) {
     let previousTicks = 0;
@@ -315,8 +344,8 @@ it('keeps the repair off paid rows, trims seat names, and does not flatten expli
     'null-fraction people receive only the leftover ticks',
   );
   assertTrue(
-    repair.includes('COALESCE(c.claimant_user_id::text, c.guest_session_id, c.id::text)'),
-    'one person with two rows gets one share',
+    repair.includes("COALESCE(NULLIF(BTRIM(c.guest_session_id), ''), c.claimant_user_id::text, c.id::text)"),
+    'one person with two rows gets one share, and a host-assigned guest stays distinct from the host',
   );
   assertTrue(repair.includes('v_remaining_ticks / v_null_count'), 'the remainder is split across people');
   assertTrue(!repair.includes('v_total / v_count'), 'the repair does not flatten every row to an even share');
@@ -325,6 +354,162 @@ it('keeps the repair off paid rows, trims seat names, and does not flatten expli
   assertTrue(sql.includes("lower(btrim(COALESCE(seated.elem->>'display_name', '')))"), 'seat order trims the name');
   assertTrue(sql.includes("lower(btrim(COALESCE(elem->>'display_name', '')))"), 'the seated limit uses the same trim');
   assertTrue(!sql.includes("lower(COALESCE(elem->>'display_name', ''))"), 'untrimmed seat names are gone');
+});
+
+function coalescesClaimantBeforeGuest(sql: string): string | null {
+  const needle = 'COALESCE(';
+  let from = 0;
+  while (from < sql.length) {
+    const start = sql.indexOf(needle, from);
+    if (start < 0) return null;
+    let depth = 0;
+    let end = start;
+    for (let i = start + needle.length - 1; i < sql.length; i += 1) {
+      const ch = sql[i];
+      if (ch === '(') depth += 1;
+      else if (ch === ')') {
+        depth -= 1;
+        if (depth === 0) {
+          end = i;
+          break;
+        }
+      }
+    }
+    const body = sql.slice(start, end + 1);
+    const claimant = body.indexOf('claimant_user_id');
+    const guest = body.indexOf('guest_session_id');
+    if (claimant >= 0 && (guest < 0 || claimant < guest)) return body;
+    from = end + 1;
+  }
+  return null;
+}
+
+function overClaimedFraction(id: string, identity: string, twelfths: number, createdAt: string, linePence: number): RepairClaim {
+  return {
+    id,
+    identity,
+    status: 'claimed',
+    ticks: TICK,
+    pence: linePence,
+    twelfths,
+    createdAt,
+  };
+}
+
+it('keeps host-assigned guests distinct and charges only the claimed slice of remaining pence', () => {
+  const hostId = 'host-1';
+  assertEqual(repairClaimantKey(hostId, null, 'host-row'), hostId);
+  assertEqual(repairClaimantKey(hostId, '', 'host-row'), hostId);
+  assertEqual(repairClaimantKey(hostId, '   ', 'host-row'), hostId);
+  assertEqual(repairClaimantKey(hostId, 'guest_a', 'guest-row'), 'guest_a');
+  assertEqual(repairClaimantKey(hostId, ' guest_b ', 'guest-row'), 'guest_b');
+  assertEqual(repairClaimantKey(null, 'guest_a', 'guest-row'), 'guest_a');
+  assertEqual(repairClaimantKey('user-b', null, 'user-row'), 'user-b');
+  assertEqual(repairClaimantKey(null, null, 'orphan'), 'orphan');
+
+  const seated = planPaidSafeRepair(TICK, 3000, [
+    { id: 'host', identity: repairClaimantKey(hostId, null, 'host'), status: 'claimed', ticks: TICK, pence: 3000, twelfths: null, createdAt: '1' },
+    { id: 'guest-a', identity: repairClaimantKey(hostId, 'guest_a', 'guest-a'), status: 'claimed', ticks: TICK, pence: 3000, twelfths: null, createdAt: '2' },
+    { id: 'guest-b', identity: repairClaimantKey(hostId, 'guest_b', 'guest-b'), status: 'claimed', ticks: TICK, pence: 3000, twelfths: null, createdAt: '3' },
+  ]);
+  assertEqual(seated.map((claim) => claim.id), ['guest-a', 'guest-b', 'host']);
+  assertEqual(new Set(seated.map((claim) => claim.identity)).size, 3);
+  assertEqual(seated.reduce((sum, claim) => sum + claim.ticks, 0), TICK);
+
+  const duplicateGuest = planPaidSafeRepair(TICK, 3000, [
+    overClaimedFraction('a1', repairClaimantKey(hostId, 'guest_a', 'a1'), 4, '1', 3000),
+    {
+      id: 'a2',
+      identity: repairClaimantKey(null, 'guest_a', 'a2'),
+      status: 'claimed',
+      ticks: TICK,
+      pence: 1,
+      twelfths: null,
+      createdAt: '2',
+    },
+    overClaimedFraction('b', repairClaimantKey(hostId, 'guest_b', 'b'), 4, '3', 3000),
+  ]);
+  assertEqual(duplicateGuest.map((claim) => claim.id), ['a1', 'b']);
+  assertEqual(duplicateGuest.every((claim) => claim.ticks === explicitTicks(4)), true);
+  assertEqual(duplicateGuest.map((claim) => claim.pence), [1000, 1000]);
+
+  const thirty = planPaidSafeRepair(TICK, 3000, [
+    overClaimedFraction('c1', 'guest_a', 4, '1', 3000),
+    overClaimedFraction('c2', 'guest_b', 4, '2', 3000),
+  ]);
+  assertEqual(proportionalClaimedPence(3000, explicitTicks(4) * 2, TICK), 2000);
+  assertEqual(thirty.map((claim) => claim.ticks), [explicitTicks(4), explicitTicks(4)]);
+  assertEqual(thirty.map((claim) => claim.pence), [1000, 1000]);
+  assertEqual(3000 - thirty.reduce((sum, claim) => sum + claim.pence, 0), 1000);
+  assertEqual(thirty.some((claim) => claim.pence === 1500), false);
+  assertEqual(planPaidSafeRepair(TICK, 3000, thirty), thirty);
+
+  const ten = planPaidSafeRepair(TICK, 1000, [
+    overClaimedFraction('c1', 'guest_a', 4, '1', 1000),
+    overClaimedFraction('c2', 'guest_b', 4, '2', 1000),
+  ]);
+  assertEqual(proportionalClaimedPence(1000, explicitTicks(4) * 2, TICK), 666);
+  assertEqual(ten.map((claim) => claim.pence), [333, 333]);
+  assertEqual(1000 - ten.reduce((sum, claim) => sum + claim.pence, 0), 334);
+  assertEqual(planPaidSafeRepair(TICK, 1000, ten), ten);
+
+  const full = planPaidSafeRepair(TICK, 1000, [
+    overClaimedFraction('c1', 'guest_a', 4, '1', 1000),
+    overClaimedFraction('c2', 'guest_b', 4, '2', 1000),
+    overClaimedFraction('c3', 'guest_c', 4, '3', 1000),
+  ]);
+  assertEqual(proportionalClaimedPence(1000, TICK, TICK), 1000);
+  assertEqual(full.map((claim) => claim.pence), [333, 333, 334]);
+  assertEqual(full.reduce((sum, claim) => sum + claim.pence, 0), 1000);
+  assertEqual(planPaidSafeRepair(TICK, 1000, full), full);
+
+  const quarter = explicitTicks(3);
+  const mixed = planPaidSafeRepair(TICK, 4000, [
+    { id: 'paid-a', identity: 'guest_a', status: 'paid', ticks: quarter, pence: 1000, twelfths: 3, createdAt: '1' },
+    overClaimedFraction('open-b', 'guest_b', 3, '2', 4000),
+  ]);
+  assertEqual(proportionalClaimedPence(3000, quarter, TICK - quarter), 1000);
+  const paidA = mixed.find((claim) => claim.id === 'paid-a');
+  const openB = mixed.find((claim) => claim.id === 'open-b');
+  assertEqual(paidA?.status, 'paid');
+  assertEqual(paidA?.ticks, quarter);
+  assertEqual(paidA?.pence, 1000);
+  assertEqual(openB?.ticks, quarter);
+  assertEqual(openB?.pence, 1000);
+  assertEqual(4000 - (paidA?.pence ?? 0) - (openB?.pence ?? 0), 2000);
+  assertEqual(planPaidSafeRepair(TICK, 4000, mixed), mixed);
+
+  const paidPastLine = TICK + quarter;
+  const exhausted = planPaidSafeRepair(TICK, 4000, [
+    { id: 'paid', identity: 'ada', status: 'paid', ticks: paidPastLine, pence: 1000, twelfths: null, createdAt: '1' },
+    overClaimedFraction('open', 'bob', 3, '2', 4000),
+  ]);
+  assertEqual(proportionalClaimedPence(3000, quarter, 0), 0);
+  assertEqual(exhausted.map((claim) => ({ id: claim.id, status: claim.status, ticks: claim.ticks, pence: claim.pence })), [
+    { id: 'paid', status: 'paid', ticks: paidPastLine, pence: 1000 },
+  ]);
+  assertEqual(planPaidSafeRepair(TICK, 4000, exhausted), exhausted);
+
+  const sql = readFileSync(`${process.cwd()}/supabase/migrations/20261203140000_build19_audit_fixes.sql`, 'utf8');
+  const repair = sourceBetween(sql, 'DO $repair$', 'REVOKE ALL ON FUNCTION public.ledger_walk_pot');
+  const guestFirst = "COALESCE(NULLIF(BTRIM(c.guest_session_id), ''), c.claimant_user_id::text, c.id::text)";
+  assertEqual(repair.split(guestFirst).length - 1, 2);
+  assertEqual(coalescesClaimantBeforeGuest(repair), null);
+  assertTrue(!repair.includes('COALESCE(c.claimant_user_id::text, c.guest_session_id, c.id::text)'), 'the repair no longer keys a guest by the host user id');
+  const guestJoin = repair.indexOf("nullif(btrim(c.guest_session_id), '') IS NOT NULL");
+  const userJoin = repair.indexOf('p.user_id = c.claimant_user_id');
+  assertTrue(guestJoin >= 0 && userJoin > guestJoin, 'the twelfth-share lookup matches the guest session before the user id');
+  assertTrue(
+    repair.includes('v_remaining_pence := GREATEST(0::bigint, v_item.line_total_pence - v_paid_pence);'),
+    'remaining pence is the line minus paid pence',
+  );
+  assertTrue(
+    repair.includes('(v_remaining_pence::numeric * LEAST(v_unpaid_ticks, v_capacity)::numeric)'),
+    'the pot is the claimed fraction of remaining pence',
+  );
+  assertTrue(repair.includes('/ v_capacity::numeric'), 'the claimed fraction is divided by remaining capacity');
+  assertTrue(repair.includes('ELSE 0::bigint'), 'a zero capacity does not divide');
+  assertTrue(repair.includes('ledger_allocate_claim_pence('), 'the claimed pot is walked in deterministic order');
 });
 
 it('keeps the last server summary when a guest refresh comes back empty', () => {
