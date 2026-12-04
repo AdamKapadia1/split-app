@@ -434,6 +434,22 @@ it('lets Leila claim from an empty local session without a 22023 mismatch', () =
   assertTrue(migration.includes('guest_session_id IS NULL'), 'a missing session is filled from the participant');
 });
 
+it('calls apply_participant_item_ticks with bigint ticks, not numeric', () => {
+  const defined = fs.readFileSync(`${process.cwd()}/supabase/migrations/20261204100000_fix_web_guest_claims.sql`, 'utf8');
+  const signature = defined.slice(defined.indexOf('CREATE OR REPLACE FUNCTION public.apply_participant_item_ticks('));
+  assertTrue(signature.includes('p_target_ticks bigint'), 'the real sixth argument is bigint');
+  assertTrue(signature.includes('p_share_token text'), 'the real seventh argument is text');
+  const caller = fs.readFileSync(`${process.cwd()}/supabase/migrations/20261204120000_fix_apply_participant_item_ticks_signature.sql`, 'utf8');
+  assertTrue(caller.includes('SECURITY DEFINER'), 'the caller stays security definer');
+  assertTrue(caller.includes('SET search_path = public'), 'search_path stays on public');
+  assertTrue(caller.includes('v_row.target_ticks::bigint'), 'the tick argument is cast to bigint');
+  assertTrue(caller.includes('END::bigint AS target_ticks'), 'the tick expression is bigint before the call');
+  assertTrue(caller.includes('p_item_id::uuid'), 'the call uses the seven-argument signature');
+  assertTrue(caller.includes('v_token::text'), 'the share token stays text');
+  assertTrue(!caller.includes(`v_row.target_ticks,
+      v_token`), 'the uncast numeric tick argument is gone');
+});
+
 let failed = 0;
 for (const test of tests) {
   try {
