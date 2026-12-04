@@ -205,6 +205,12 @@ it('allows a share-token guest to write only their own claims', () => {
   assertTrue(!/receipt_splits/i.test(migration), 'guests cannot rewrite receipt splits');
   assertTrue(migration.includes('REVOKE ALL ON FUNCTION public.web_guest_apply_own_claim(uuid, text, text, bigint, text) FROM PUBLIC, anon, authenticated'), 'anonymous clients cannot call the helper directly');
   assertTrue(migration.includes('guest_session_id = id::text'), 'a guest without a session still receives a UUID');
+  const dedupe = migration.indexOf('SET guest_session_id = gen_random_uuid()::text');
+  const index = migration.indexOf('CREATE UNIQUE INDEX IF NOT EXISTS receipt_share_participants_guest_session');
+  const backfill = migration.lastIndexOf('ELSE p.id::text');
+  assertTrue(dedupe >= 0 && index > dedupe, 'duplicates are split before the unique index is created');
+  assertTrue(backfill > index, 'the session backfill runs after the unique index');
+  assertTrue(migration.includes('(earlier.created_at, earlier.id) < (dup.created_at, dup.id)'), 'the earliest session id is kept');
 
   const screen = fs.readFileSync(`${process.cwd()}/src/app/s/[token].tsx`, 'utf8');
   assertTrue(screen.includes("I'm not listed") || screen.includes('I&apos;m not listed'), 'the name entry control stays');

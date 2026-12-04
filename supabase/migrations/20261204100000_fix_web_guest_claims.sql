@@ -11,6 +11,27 @@
 -- the group balance rows, or anyone else's claims.
 --
 -- Idempotent. Run this file in the Supabase SQL editor if it is not applied yet.
+--
+-- Duplicate (receipt_id, guest_session_id) pairs raise 23505 on
+-- receipt_share_participants_guest_session. Keep the earliest row. Give every
+-- later copy a new session id before creating that unique index, and before
+-- the backfill that fills a missing session with the participant id.
+
+UPDATE public.receipt_share_participants AS dup
+SET guest_session_id = gen_random_uuid()::text
+WHERE dup.guest_session_id IS NOT NULL
+  AND EXISTS (
+    SELECT 1
+    FROM public.receipt_share_participants AS earlier
+    WHERE earlier.receipt_id = dup.receipt_id
+      AND earlier.guest_session_id = dup.guest_session_id
+      AND earlier.id <> dup.id
+      AND (earlier.created_at, earlier.id) < (dup.created_at, dup.id)
+  );
+
+CREATE UNIQUE INDEX IF NOT EXISTS receipt_share_participants_guest_session
+  ON public.receipt_share_participants (receipt_id, guest_session_id)
+  WHERE guest_session_id IS NOT NULL;
 
 CREATE OR REPLACE FUNCTION public.web_guest_apply_own_claim(
   p_item_id uuid,
@@ -680,9 +701,18 @@ BEGIN
 END;
 $fn$;
 
-UPDATE public.receipt_share_participants
-SET guest_session_id = id::text
-WHERE is_guest IS TRUE
-  AND user_id IS NULL
-  AND is_host IS NOT TRUE
-  AND guest_session_id IS NULL;
+UPDATE public.receipt_share_participants AS p
+SET guest_session_id = CASE
+  WHEN EXISTS (
+    SELECT 1
+    FROM public.receipt_share_participants AS taken
+    WHERE taken.receipt_id = p.receipt_id
+      AND taken.id <> p.id
+      AND taken.guest_session_id = p.id::text
+  ) THEN gen_random_uuid()::text
+  ELSE p.id::text
+END
+WHERE p.is_guest IS TRUE
+  AND p.user_id IS NULL
+  AND p.is_host IS NOT TRUE
+  AND p.guest_session_id IS NULL;
