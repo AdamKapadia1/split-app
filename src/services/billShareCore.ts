@@ -56,6 +56,9 @@ export function asShareError(
     }
     return new BillShareServiceError('INVALID', 'This split link is expired or has been turned off by the host.');
   }
+  if (operation === 'mutateSharedBill' && (sql === '42883' || sql === 'P0001')) {
+    return new BillShareServiceError('INVALID', `Could not update this split. (${sql})`);
+  }
   return new BillShareServiceError(fallbackCode, mapErrorToUserMessage(error, fallback));
 }
 

@@ -65,7 +65,8 @@ it('wires the compact rules into the assign screen and the guest link', () => {
   assertTrue(split.includes('serviceControlModel'), 'service uses the compact control');
   assertTrue(!web.includes('SplitCountdownCard'), 'the guest link has one summary card');
   assertTrue(!web.includes('Claim service'), 'service is not manually claimed on the web');
-  assertTrue(web.includes('expandedSplitItemId'), 'web fractions stay behind one split toggle');
+  assertTrue(web.includes('webGuestEqualSplitPayload'), 'web split joins an equal share in one tap');
+  assertTrue(!web.includes('slice > openToMe'), 'a full line does not disable Split');
 });
 
 let failed = 0;

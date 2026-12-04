@@ -3,13 +3,24 @@ import { summaryFromSharedBill } from '../canonicalLedger';
 import { resetTelemetryForTests, setTelemetrySinkForTests } from '../../utils/sentry';
 import {
   capGuestClaimTwelfths,
+  claimantBadgeOverflow,
   claimsAfterGuestEdit,
+  equalSplitLinePence,
+  equalSplitTickShares,
   formatShareError,
   guestClaimDecision,
   guestClaimRejection,
+  guestEqualSplitDecision,
   guestLedgerTicks,
+  joinEqualSplit,
+  leaveEqualSplit,
   resolveWebGuestSession,
+  singleItemTap,
+  splitButtonLabel,
+  splitWaysLabel,
+  unitSlicePence,
   webGuestClaimPayload,
+  webGuestEqualSplitPayload,
   webGuestJoinPayload,
   webGuestPayPayload,
 } from '../webGuestClaim';
@@ -448,6 +459,160 @@ it('calls apply_participant_item_ticks with bigint ticks, not numeric', () => {
   assertTrue(caller.includes('v_token::text'), 'the share token stays text');
   assertTrue(!caller.includes(`v_row.target_ticks,
       v_token`), 'the uncast numeric tick argument is gone');
+});
+
+function seatId(index: number): string {
+  return `00000000-0000-4000-8000-${index.toString(16).padStart(12, '0')}`;
+}
+
+const JAY = '99999999-9999-4999-8999-999999999999';
+const FOURTH = '88888888-8888-4888-8888-888888888888';
+const FRIES = '77777777-7777-4777-8777-777777777777';
+const WINE = '66666666-6666-4666-8666-666666666666';
+
+it('splits Beef Fat Fries four ways when Adam and Leila are already paid', () => {
+  const adam = { participantId: HOST, createdAt: '2026-04-01T00:00:01.000Z' };
+  const leila = { participantId: LEILA, createdAt: '2026-04-01T00:00:02.000Z' };
+  const held = [adam, leila];
+  const unitBlock = guestClaimDecision({
+    requested: 12,
+    quantity: 1,
+    participantId: JAY,
+    claims: held.map((seat) => ({ participantId: seat.participantId, twelfths: 12 })),
+  });
+  assertEqual(unitBlock.ok, false);
+  const join = guestEqualSplitDecision({
+    participantId: JAY,
+    claimIds: held.map((seat) => seat.participantId),
+  });
+  assertEqual(join, { ok: true, action: 'join_equal' });
+  assertEqual(singleItemTap(JAY, held.map((seat) => seat.participantId)), 'join_equal');
+  let seats = held;
+  seats = joinEqualSplit(seats, { participantId: JAY, createdAt: '2026-04-01T00:00:03.000Z' });
+  seats = joinEqualSplit(seats, { participantId: FOURTH, createdAt: '2026-04-01T00:00:04.000Z' });
+  const fries = equalSplitLinePence({ linePence: 450, claimants: seats });
+  assertEqual(fries.ticks.map((row) => row.ticks), [180180, 180180, 180180, 180180]);
+  assertEqual(fries.totalTicks, 720720);
+  assertEqual(fries.totalPence, 450);
+  const payload = webGuestEqualSplitPayload({
+    itemId: FRIES,
+    participantId: JAY,
+    guestSessionId: GUEST,
+    displayName: 'Jay',
+  });
+  assertEqual(payload?.equal_split, true);
+  assertTrue(payload != null && !('claimed_twelfths' in payload), 'a join is not sent as a fixed twelfth');
+  assertEqual(webGuestEqualSplitPayload({
+    itemId: FRIES,
+    participantId: HOST,
+    isHost: true,
+    viewerIsHost: false,
+  }), null);
+  const mapped = asShareError(
+    { code: '42883', message: 'function public.apply_participant_item_ticks does not exist' },
+    'FAILED',
+    'Could not update that item.',
+    'mutateSharedBill',
+  );
+  assertEqual(mapped.code, 'INVALID');
+  assertTrue(mapped.message.includes('(42883)'), 'a signature mismatch stays on the banner');
+  assertTrue(!mapped.message.includes('22023') || mapped.message.includes('42883'), '42883 is not rewritten as a missing token');
+});
+
+it('splits a £50 bottle of wine ten ways at £5.00 each', () => {
+  const seats = Array.from({ length: 10 }, (_, index) => ({
+    participantId: seatId(index + 1),
+    createdAt: `2026-05-01T00:00:${String(index).padStart(2, '0')}.000Z`,
+  }));
+  const wine = equalSplitLinePence({ linePence: 5000, claimants: seats });
+  assertEqual(wine.ticks.every((row) => row.ticks === 72072), true);
+  assertEqual(wine.ticks.reduce((sum, row) => sum + row.ticks, 0), 720720);
+  assertEqual(wine.pence.every((row) => row.allocatedPence === 500), true);
+  assertEqual(wine.totalPence, 5000);
+  const payload = webGuestEqualSplitPayload({
+    itemId: WINE,
+    participantId: seats[9].participantId,
+    guestSessionId: GUEST,
+    displayName: 'Guest',
+  });
+  assertEqual(payload?.equal_split, true);
+  assertEqual(splitWaysLabel(seats.length), 'Split 10 ways');
+  const badges = claimantBadgeOverflow(seats);
+  assertEqual(badges.shown.length, 4);
+  assertEqual(badges.extra, 6);
+});
+
+it('distributes a 17-way split so the ticks sum to 720720', () => {
+  const seats = Array.from({ length: 17 }, (_, index) => ({
+    participantId: seatId(index + 1),
+    createdAt: `2026-06-01T00:00:${String(index).padStart(2, '0')}.000Z`,
+  }));
+  const shares = equalSplitTickShares(seats);
+  assertEqual(shares.slice(0, 5).every((row) => row.ticks === 42396), true);
+  assertEqual(shares.slice(5).every((row) => row.ticks === 42395), true);
+  assertEqual(shares.reduce((sum, row) => sum + row.ticks, 0), 720720);
+  const reversed = equalSplitTickShares([...seats].reverse());
+  assertEqual(reversed[0].participantId, seats[0].participantId);
+  assertEqual(reversed[0].ticks, 42396);
+});
+
+it('rebalances the remaining nine people when guest 10 leaves a 10-way split', () => {
+  const seats = Array.from({ length: 10 }, (_, index) => ({
+    participantId: seatId(index + 1),
+    createdAt: `2026-05-01T00:00:${String(index).padStart(2, '0')}.000Z`,
+  }));
+  const left = leaveEqualSplit(seats, seats[9].participantId);
+  const shares = equalSplitTickShares(left);
+  assertEqual(shares.length, 9);
+  assertEqual(shares.every((row) => row.ticks === 80080), true);
+  assertEqual(shares.reduce((sum, row) => sum + row.ticks, 0), 720720);
+  assertEqual(guestEqualSplitDecision({
+    participantId: seats[9].participantId,
+    claimIds: seats.map((seat) => seat.participantId),
+  }), { ok: true, action: 'leave_equal' });
+  assertEqual(singleItemTap(seats[0].participantId, [seats[0].participantId]), 'release');
+  assertEqual(splitButtonLabel(true), 'Split · In');
+});
+
+it('still prices 1 of 3 Double Cheeseburgers at £12.50', () => {
+  assertEqual(unitSlicePence(3750, 3, 1), 1250);
+  assertTrue(unitSlicePence(3750, 3, 1) !== 3750, 'one burger is not the whole line');
+  assertEqual(guestLedgerTicks(12), 720720);
+  assertEqual(guestClaimDecision({
+    requested: 12,
+    quantity: 3,
+    participantId: PART,
+    claims: [],
+  }).ok, true);
+});
+
+it('allows unlimited equal splits without 22023 or 42883 in the new migration', () => {
+  const migration = fs.readFileSync(`${process.cwd()}/supabase/migrations/20261204130000_allow_unlimited_n_way_guest_split.sql`, 'utf8');
+  assertTrue(migration.includes('SECURITY DEFINER'), 'equal split stays security definer');
+  assertTrue(migration.includes('SET search_path = public'), 'search_path stays on public');
+  assertTrue(migration.includes('720720::bigint'), 'the line size is bigint');
+  assertTrue(migration.includes('v_base := (v_total / v_count)::bigint'), 'base ticks are bigint');
+  assertTrue(migration.includes('v_rem := (v_total % v_count)::bigint'), 'the remainder is bigint');
+  assertTrue(migration.includes('ORDER BY c.created_at ASC, c.participant_id ASC'), 'remainder order is deterministic');
+  assertTrue(migration.includes('v_target::bigint'), 'apply_participant_item_ticks receives bigint ticks');
+  assertTrue(migration.includes('0::bigint'), 'a cleared share is bigint');
+  assertTrue(migration.includes('v_row.target_ticks::bigint'), 'the unit rebalance call stays bigint');
+  assertTrue(migration.includes("current_setting('split.equal_rebalance', true) IS DISTINCT FROM 'on'"), 'a full line does not reject an equal-split join');
+  assertTrue(migration.includes('recalculate_shared_bill(v_id, false)'), 'anonymous guest sync stays off');
+  assertTrue(migration.includes('GRANT EXECUTE ON FUNCTION public.update_shared_bill_claim(text, text, jsonb) TO anon, authenticated'), 'guests can still call the share RPC');
+  assertTrue(migration.includes('REVOKE ALL ON FUNCTION public.web_guest_equal_split(text, uuid, uuid) FROM PUBLIC, anon, authenticated'), 'the helper is not callable by anon');
+  assertTrue(!migration.includes("RAISE EXCEPTION 'That item is already claimed.'"), 'equal split does not refuse a full line');
+  assertTrue(!/paid_by/i.test(migration), 'guests cannot change who paid');
+  assertTrue(!/receipt_splits/i.test(migration), 'guests cannot rewrite receipt splits');
+  assertTrue(!migration.includes('::numeric'), 'tick arguments are not numeric');
+  const screen = fs.readFileSync(`${process.cwd()}/src/app/s/[token].tsx`, 'utf8');
+  assertTrue(screen.includes('webGuestEqualSplitPayload'), 'Split sends an equal-split join');
+  assertTrue(screen.includes('splitButtonLabel'), 'the active guest can see they are in the split');
+  assertTrue(screen.includes('claimantBadgeOverflow'), 'more than four people collapse to a +N pill');
+  assertTrue(screen.includes('splitWaysLabel'), 'the row shows how many ways it is split');
+  assertTrue(screen.includes('fetchLedgerSummary'), 'your share refreshes from the ledger summary');
+  assertTrue(screen.includes('pointerEvents="box-none"'), 'steppers stay outside the row press');
+  assertTrue(!screen.includes('slice > openToMe'), 'fixed fractions no longer block a full line');
 });
 
 let failed = 0;

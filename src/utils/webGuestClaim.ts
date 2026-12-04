@@ -3,7 +3,10 @@
  * Postgres 22023 is invalid_parameter_value. The share RPC raises it when
  * the participant id is not a UUID, the guest session is not a UUID, or the
  * requested twelfths do not fit the line. A null fraction is one unit.
+ * Equal-split joins are a separate action: a full line is not a refusal.
  */
+
+import { activeClaimPence } from '@/utils/ledgerMath';
 
 const UUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TICKS_PER_UNIT = 720720;
@@ -230,4 +233,172 @@ export function guestParticipantStorageKey(token: string): string {
 
 export function guestSessionStorageKey(token: string): string {
   return `velor.share.guest-session.${token}`;
+}
+
+export type EqualSplitSeat = {
+  participantId: string;
+  createdAt: string;
+};
+
+/** Whole line in ticks. One unit is 720720. A 3× line is 3 × 720720. */
+export function equalSplitTotalTicks(quantity = 1): number {
+  const count = Math.max(1, Math.trunc(quantity) || 1);
+  return count * TICKS_PER_UNIT;
+}
+
+/**
+ * Equal shares ordered by (createdAt ASC, participantId ASC).
+ * The first `total % N` people receive one extra tick. The sum is the line.
+ */
+export function equalSplitTickShares(
+  claimants: readonly EqualSplitSeat[],
+  quantity = 1,
+): { participantId: string; ticks: number }[] {
+  const ordered = sortEqualSeats(claimants);
+  const count = ordered.length;
+  if (count === 0) return [];
+  const total = equalSplitTotalTicks(quantity);
+  const base = Math.floor(total / count);
+  const remainder = total - base * count;
+  return ordered.map((seat, index) => ({
+    participantId: seat.participantId,
+    ticks: base + (index < remainder ? 1 : 0),
+  }));
+}
+
+/** Penny waterfall over equal ticks. The slices sum to the line total. */
+export function equalSplitLinePence(input: {
+  linePence: number;
+  quantity?: number;
+  claimants: readonly EqualSplitSeat[];
+}): {
+  ticks: { participantId: string; ticks: number }[];
+  pence: { id: string; allocatedPence: number }[];
+  totalTicks: number;
+  totalPence: number;
+} {
+  const quantity = input.quantity ?? 1;
+  const ticks = equalSplitTickShares(input.claimants, quantity);
+  const totalTicks = equalSplitTotalTicks(quantity);
+  const priced = activeClaimPence({
+    lineTotalPence: input.linePence,
+    totalTicks,
+    claims: ticks.map((row) => ({ id: row.participantId, ticks: row.ticks })),
+  });
+  return {
+    ticks,
+    pence: priced.claims,
+    totalTicks,
+    totalPence: priced.totalAllocatedPence,
+  };
+}
+
+/** 1 of 3 on a £37.50 line is one unit of ticks, priced at £12.50. */
+export function unitSlicePence(linePence: number, quantity: number, units: number): number {
+  const count = Math.max(1, Math.trunc(quantity) || 1);
+  const take = Math.max(0, Math.trunc(units));
+  const totalTicks = count * TICKS_PER_UNIT;
+  const ticks = Math.min(totalTicks, take * TICKS_PER_UNIT);
+  if (ticks <= 0) return 0;
+  return activeClaimPence({
+    lineTotalPence: linePence,
+    totalTicks,
+    claims: [{ id: 'slice', ticks }],
+  }).totalAllocatedPence;
+}
+
+export function joinEqualSplit(seats: readonly EqualSplitSeat[], seat: EqualSplitSeat): EqualSplitSeat[] {
+  if (seats.some((row) => row.participantId === seat.participantId)) return [...seats];
+  return [...seats, seat];
+}
+
+export function leaveEqualSplit(seats: readonly EqualSplitSeat[], participantId: string): EqualSplitSeat[] {
+  return seats.filter((row) => row.participantId !== participantId);
+}
+
+export type SingleItemTap = 'claim_all' | 'release' | 'join_equal' | 'leave_equal';
+
+/** Row tap on a 1× item. A line other people already hold is a join, never a no-op. */
+export function singleItemTap(participantId: string, claimIds: readonly string[]): SingleItemTap {
+  const mine = claimIds.includes(participantId);
+  const others = claimIds.some((id) => id !== participantId);
+  if (!mine && !others) return 'claim_all';
+  if (mine && !others) return 'release';
+  if (!mine) return 'join_equal';
+  return 'leave_equal';
+}
+
+/** Split toggles membership. A full line and a Paid claimant do not block the join. */
+export function guestEqualSplitDecision(input: {
+  participantId: string;
+  claimIds: readonly string[];
+}): { ok: true; action: 'join_equal' | 'leave_equal' } {
+  const action = input.claimIds.includes(input.participantId) ? 'leave_equal' : 'join_equal';
+  return { ok: true, action };
+}
+
+export function splitWaysLabel(count: number): string | null {
+  const people = Math.trunc(count);
+  if (people < 2) return null;
+  return `Split ${people} ways`;
+}
+
+export function splitButtonLabel(inSplit: boolean): string {
+  return inSplit ? 'Split · In' : 'Split';
+}
+
+export function claimantBadgeOverflow<T>(entries: readonly T[], limit = 4): { shown: T[]; extra: number } {
+  const cap = Math.max(1, Math.trunc(limit) || 4);
+  if (entries.length <= cap) return { shown: [...entries], extra: 0 };
+  return { shown: entries.slice(0, cap), extra: entries.length - cap };
+}
+
+export function claimsAfterEqualToggle(
+  claims: readonly GuestFractionClaim[],
+  participantId: string,
+): GuestFractionClaim[] {
+  const inSplit = claims.some((claim) => claim.participantId === participantId);
+  const next = inSplit
+    ? claims.filter((claim) => claim.participantId !== participantId)
+    : [...claims, { participantId, twelfths: null }];
+  return next.map((claim) => ({ participantId: claim.participantId, twelfths: null }));
+}
+
+/** Join or leave. No claimed_twelfths, so a full line is not sent as a unit claim. */
+export function webGuestEqualSplitPayload(input: {
+  itemId: string;
+  participantId: string;
+  guestSessionId?: string | null;
+  displayName?: string | null;
+  isHost?: boolean;
+  viewerIsHost?: boolean;
+}): Record<string, unknown> | null {
+  if (!isGuestSessionUuid(input.itemId) || !isGuestSessionUuid(input.participantId)) return null;
+  if (input.isHost && !input.viewerIsHost) return null;
+  const payload: Record<string, unknown> = {
+    item_id: input.itemId.trim(),
+    participant_id: input.participantId.trim(),
+    equal_split: true,
+  };
+  const session = input.guestSessionId?.trim() ?? '';
+  const name = input.displayName?.trim() ?? '';
+  if (!isGuestSessionUuid(session)) return payload;
+  payload.guest_session_id = session;
+  if (name.length >= 1 && name.length <= 40 && !name.includes('@')) payload.display_name = name;
+  return payload;
+}
+
+function sortEqualSeats(claimants: readonly EqualSplitSeat[]): EqualSplitSeat[] {
+  const byId = new Map<string, EqualSplitSeat>();
+  for (const seat of claimants) {
+    const existing = byId.get(seat.participantId);
+    if (!existing || seat.createdAt < existing.createdAt) byId.set(seat.participantId, seat);
+  }
+  return [...byId.values()].sort((left, right) => {
+    if (left.createdAt < right.createdAt) return -1;
+    if (left.createdAt > right.createdAt) return 1;
+    if (left.participantId < right.participantId) return -1;
+    if (left.participantId > right.participantId) return 1;
+    return 0;
+  });
 }
