@@ -123,7 +123,7 @@ class BillShareService {
       }
       return { shareToken, shareEnabled: true };
     } catch (error) {
-      throw asShareError(error, 'FAILED', 'Could not create the share link.');
+      throw asShareError(error, 'FAILED', 'Could not create the share link.', 'enableBillShare');
     }
   }
 
@@ -134,7 +134,7 @@ class BillShareService {
       const { error } = await client.rpc('revoke_bill_share', { p_bill_id: id });
       if (error) throw error;
     } catch (error) {
-      throw asShareError(error, 'FAILED', 'Could not turn off the share link.');
+      throw asShareError(error, 'FAILED', 'Could not turn off the share link.', 'revokeBillShare');
     }
   }
 
@@ -155,7 +155,7 @@ class BillShareService {
         shareEnabled: row?.share_enabled === true && shareToken !== null,
       };
     } catch (error) {
-      throw asShareError(error, 'FAILED', 'Could not load the share link.');
+      throw asShareError(error, 'FAILED', 'Could not load the share link.', 'getShareStatus');
     }
   }
 
@@ -166,6 +166,8 @@ class BillShareService {
       () => requireClient().rpc('get_shared_bill', { p_share_token: shareToken }),
       parseSharedBill,
       'Could not load this split.',
+      undefined,
+      'fetchSharedBill',
     );
   }
 
@@ -182,7 +184,7 @@ class BillShareService {
       if (data == null) return null;
       return parseSharedBill(data);
     } catch (error) {
-      throw asShareError(error, 'FAILED', 'Could not update this split.');
+      throw asShareError(error, 'FAILED', 'Could not update this split.', 'mutateSharedBill');
     }
   }
 
@@ -193,6 +195,8 @@ class BillShareService {
       () => requireClient().rpc('get_host_claim_state', { p_receipt_id: id }),
       parseHostClaimState,
       'Could not load your items.',
+      undefined,
+      'fetchHostClaims',
     );
   }
 
@@ -209,7 +213,7 @@ class BillShareService {
       if (data == null) return null;
       return parseHostClaimState(data);
     } catch (error) {
-      throw asShareError(error, 'FAILED', 'Could not update your items.');
+      throw asShareError(error, 'FAILED', 'Could not update your items.', 'setHostClaims');
     }
   }
 
@@ -226,7 +230,7 @@ class BillShareService {
       if (data == null) return null;
       return parseHostClaimState(data);
     } catch (error) {
-      throw asShareError(error, 'FAILED', 'Could not confirm your items.');
+      throw asShareError(error, 'FAILED', 'Could not confirm your items.', 'confirmHostItems');
     }
   }
 }

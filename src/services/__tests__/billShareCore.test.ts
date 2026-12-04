@@ -141,7 +141,7 @@ for (const reader of readers) {
       assertEqual(error.code, 'FAILED');
       assertEqual(rpc.calls, 2);
       assertEqual(log.calls.length, 1);
-      assertEqual(log.calls[0], ['BillShareService', { code: 'FAILED' }]);
+      assertEqual(log.calls[0], ['BillShareService', { operation: 'billShare', code: 'FAILED' }]);
     } finally {
       log.restore();
     }
@@ -156,7 +156,7 @@ for (const reader of readers) {
       assertEqual(error.code, 'UNAUTHORIZED');
       assertEqual(rpc.calls, 1);
       assertEqual(timer.waits, []);
-      assertEqual(log.calls[0], ['BillShareService', { code: '42501' }]);
+      assertEqual(log.calls[0], ['BillShareService', { operation: 'billShare', code: '42501', pgCode: '42501' }]);
     } finally {
       log.restore();
     }
@@ -243,7 +243,7 @@ it('asShareError maps 22023 to INVALID and logs only the code', () => {
       'Could not load this split.',
     );
     assertEqual(mapped.code, 'INVALID');
-    assertEqual(log.calls, [['BillShareService', { code: '22023' }]]);
+    assertEqual(log.calls, [['BillShareService', { operation: 'billShare', code: '22023', pgCode: '22023' }]]);
     const logged = JSON.stringify(log.calls);
     assertTrue(!logged.includes('ada@example.com') && !logged.includes('£') && !logged.includes('token abc'), 'PII reached the log');
   } finally {
@@ -256,7 +256,7 @@ it('asShareError now logs real SQLSTATEs instead of a blank code', () => {
   try {
     const mapped = asShareError({ code: '57014', message: 'canceling statement due to statement timeout' }, 'FAILED', 'Could not load your items.');
     assertEqual(mapped.code, 'FAILED');
-    assertEqual(log.calls, [['BillShareService', { code: '57014' }]]);
+    assertEqual(log.calls, [['BillShareService', { operation: 'billShare', code: '57014', pgCode: '57014' }]]);
   } finally {
     log.restore();
   }

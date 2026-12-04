@@ -33,10 +33,20 @@ export class BillShareServiceError extends Error {
 
 export const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-export function asShareError(error: unknown, fallbackCode: BillShareCode, fallback: string): BillShareServiceError {
+export function asShareError(
+  error: unknown,
+  fallbackCode: BillShareCode,
+  fallback: string,
+  operation = 'billShare',
+): BillShareServiceError {
   if (error instanceof BillShareServiceError) return error;
   const sql = readSafeErrorCode(error, '');
-  logger.error('BillShareService', { code: sql || fallbackCode });
+  const pgCode = /^[0-9A-Z]{5}$/.test(sql) ? sql : '';
+  logger.error('BillShareService', {
+    operation,
+    code: sql || fallbackCode,
+    ...(pgCode ? { pgCode } : {}),
+  });
   if (sql === '42501' || sql === '28000' || sql === 'PGRST301') {
     return new BillShareServiceError('UNAUTHORIZED', mapErrorToUserMessage(error, 'You cannot change this share link.'));
   }
@@ -110,13 +120,14 @@ export async function runReadRpc<T>(
   parse: (data: unknown) => T,
   fallback: string,
   sleep?: Sleep,
+  operation = 'billShare',
 ): Promise<T | null> {
   try {
     const data = await readRpcWithRetry(call, sleep);
     if (data == null) return null;
     return parse(data);
   } catch (error) {
-    throw asShareError(error, 'FAILED', fallback);
+    throw asShareError(error, 'FAILED', fallback, operation);
   }
 }
 

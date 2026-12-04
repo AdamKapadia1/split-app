@@ -104,7 +104,15 @@ function readTelemetryHints(args: unknown[]) {
       : null;
   const operation = namedOperation ?? 'unspecified';
   const unauthenticated = record?.unauthenticated === true;
-  return { scope, operation, unauthenticated };
+  const pgCode = record && typeof record.pgCode === 'string' && /^[0-9A-Z]{5}$/.test(record.pgCode)
+    ? record.pgCode
+    : '';
+  return {
+    scope,
+    operation,
+    unauthenticated,
+    ...(pgCode ? { tags: { pgCode } } : {}),
+  };
 }
 
 function reportHandledError(args: unknown[]) {

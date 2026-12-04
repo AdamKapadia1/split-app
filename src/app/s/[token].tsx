@@ -40,8 +40,10 @@ import {
 import { formatPence } from '@/utils/money';
 import { settlementDisplayPence, sharedConfirmClaimWrites, sharedHostConfirmShare } from '@/utils/receiptViewModel';
 import { beginLocalMutation, captureEpoch, createSyncGate, finishLocalMutation, mayApplyRemoteSnapshot } from '@/utils/splitSync';
+import { createClaimIdempotencyKey } from '@/utils/claimOutcome';
 import { allocateUnitMinor } from '@/utils/receiptLedger';
 import { effectiveClaimTwelfths, fractionTwelfths, TWELFTHS_PER_UNIT, unitsLeftLabel } from '@/utils/guestShareLedger';
+import { capGuestClaimTwelfths, webGuestClaimPayload, webGuestJoinPayload } from '@/utils/webGuestClaim';
 import { retainLedgerSummary, summaryFromSharedBill, vatCaption, type CanonicalLedgerSummary } from '@/utils/canonicalLedger';
 import { itemControlModel, nextExpandedSplitItem, serviceControlModel } from '@/utils/compactSplitControls';
 import {
@@ -182,7 +184,8 @@ export default function SharedSplitScreen() {
 
   async function join() {
     const name = cleanGuestName(draftName);
-    if (!name || joining) {
+    const payload = name ? webGuestJoinPayload(name, createClaimIdempotencyKey()) : null;
+    if (!payload || joining) {
       setNotice('Enter a first name, up to 40 characters.');
       return;
     }
@@ -192,12 +195,13 @@ export default function SharedSplitScreen() {
     setJoining(true);
     setNotice(null);
     try {
-      const next = await billShareService.mutateSharedBill(token, 'toggle_item_claim', { display_name: name });
+      const next = await billShareService.mutateSharedBill(token, 'toggle_item_claim', payload);
       if (!next) {
         setPhase('invalid');
         return;
       }
-      const created = next.participants.find((entry) => entry.isGuest && entry.displayName.toLowerCase() === name.toLowerCase());
+      const created = next.participants.find((entry) => entry.guestSessionId === payload.guest_session_id)
+        ?? next.participants.find((entry) => entry.isGuest && entry.displayName.toLowerCase() === payload.display_name.toLowerCase());
       setBill(next);
       setPhase('ready');
       if (created) remember(created.id);
@@ -218,6 +222,26 @@ export default function SharedSplitScreen() {
       setNotice('The host claims their own items.');
       return;
     }
+    const item = bill.items.find((entry) => entry.id === itemId);
+    if (!item || !person) return;
+    const capped = capGuestClaimTwelfths({
+      requested: twelfths,
+      quantity: item.quantity,
+      participantId,
+      claims: item.claimedBy.map((entry) => ({ participantId: entry.id, twelfths: entry.claimedTwelfths })),
+    });
+    if (capped == null) return;
+    const payload = webGuestClaimPayload({
+      itemId,
+      participantId,
+      guestSessionId: person.guestSessionId,
+      displayName: person.displayName,
+      twelfths: capped,
+    });
+    if (!payload) {
+      setNotice('Could not update that item.');
+      return;
+    }
     const release = tryAcquireLocks([busy]);
     if (!release) return;
     const previous = bill;
@@ -225,11 +249,7 @@ export default function SharedSplitScreen() {
     setBusyItemId(itemId);
     setNotice(null);
     try {
-      const next = await billShareService.mutateSharedBill(token, 'toggle_item_claim', {
-        item_id: itemId,
-        participant_id: participantId,
-        claimed_twelfths: twelfths,
-      });
+      const next = await billShareService.mutateSharedBill(token, 'toggle_item_claim', payload);
       if (!next) {
         setBill(previous);
         setPhase('invalid');
@@ -472,7 +492,10 @@ export default function SharedSplitScreen() {
     })),
   }) : null;
   const summary = remoteSummary ?? localSummary;
-  const mine = participantId ? summary?.participants.find((entry) => entry.id === participantId) ?? null : null;
+  const mine = participantId ? summary?.participants.find((entry) => (
+    entry.id === participantId
+    || (person?.guestSessionId != null && entry.guestSessionId === person.guestSessionId)
+  )) ?? null : null;
   const myItems = mine?.itemsPence ?? 0;
   const myService = (mine?.servicePence ?? 0) - (mine?.discountPence ?? 0);
   const myShare = mine?.totalPence ?? 0;
