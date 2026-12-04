@@ -51,6 +51,9 @@ export function asShareError(
     return new BillShareServiceError('UNAUTHORIZED', mapErrorToUserMessage(error, 'You cannot change this share link.'));
   }
   if (sql === '22023') {
+    if (operation === 'mutateSharedBill') {
+      return new BillShareServiceError('INVALID', 'Could not update this split. (22023)');
+    }
     return new BillShareServiceError('INVALID', 'This split link is expired or has been turned off by the host.');
   }
   return new BillShareServiceError(fallbackCode, mapErrorToUserMessage(error, fallback));

@@ -43,7 +43,17 @@ import { beginLocalMutation, captureEpoch, createSyncGate, finishLocalMutation, 
 import { createClaimIdempotencyKey } from '@/utils/claimOutcome';
 import { allocateUnitMinor } from '@/utils/receiptLedger';
 import { effectiveClaimTwelfths, fractionTwelfths, TWELFTHS_PER_UNIT, unitsLeftLabel } from '@/utils/guestShareLedger';
-import { capGuestClaimTwelfths, webGuestClaimPayload, webGuestJoinPayload } from '@/utils/webGuestClaim';
+import {
+  claimsAfterGuestEdit,
+  formatShareError,
+  guestClaimDecision,
+  guestParticipantStorageKey,
+  guestSessionStorageKey,
+  resolveWebGuestSession,
+  webGuestClaimPayload,
+  webGuestJoinPayload,
+  webGuestPayPayload,
+} from '@/utils/webGuestClaim';
 import { retainLedgerSummary, summaryFromSharedBill, vatCaption, type CanonicalLedgerSummary } from '@/utils/canonicalLedger';
 import { itemControlModel, nextExpandedSplitItem, serviceControlModel } from '@/utils/compactSplitControls';
 import {
@@ -78,7 +88,8 @@ export default function SharedSplitScreen() {
   const [joining, setJoining] = useState(false);
   const [busyItemId, setBusyItemId] = useState<string | null>(null);
   const [expandedSplitItemId, setExpandedSplitItemId] = useState<string | null>(null);
-  const [remoteSummary, setRemoteSummary] = useState<CanonicalLedgerSummary | null>(null);
+  const [settledSummary, setSettledSummary] = useState<{ stamp: string; summary: CanonicalLedgerSummary } | null>(null);
+  const summarySeq = useRef(0);
   const [paying, setPaying] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -121,8 +132,11 @@ export default function SharedSplitScreen() {
       setPhase('ready');
       setParticipantId((current) => {
         const stored = current ?? readStoredParticipant(token);
-        if (stored && next.participants.some((person) => person.id === stored)) return stored;
-        return current && next.participants.some((person) => person.id === current) ? current : null;
+        const storedPerson = stored ? next.participants.find((person) => person.id === stored) : null;
+        if (storedPerson && !(storedPerson.isHost && !next.bill.viewerIsHost)) return storedPerson.id;
+        const currentPerson = current ? next.participants.find((person) => person.id === current) : null;
+        if (currentPerson && !(currentPerson.isHost && !next.bill.viewerIsHost)) return currentPerson.id;
+        return null;
       });
       const guestId = readStoredParticipant(token);
       if (guestId) {
@@ -207,8 +221,9 @@ export default function SharedSplitScreen() {
       if (created) remember(created.id);
       setAdding(false);
       setDraftName('');
+      if (created?.guestSessionId) writeStoredGuestSession(token, created.guestSessionId);
     } catch (error) {
-      setNotice(error instanceof BillShareServiceError ? error.message : 'Could not add that name.');
+      setNotice(shareFailure(error, 'Could not add that name.'));
     } finally {
       release();
       finishLocalMutation(syncGate.current);
@@ -217,29 +232,51 @@ export default function SharedSplitScreen() {
   }
 
   async function setTwelfths(itemId: string, twelfths: number) {
-    if (!bill || !participantId || busy.current) return;
-    if (person?.isHost && !bill.bill.viewerIsHost) {
-      setNotice('The host claims their own items.');
+    if (!bill || !participantId) {
+      setNotice(formatShareError('INVALID_PARTICIPANT', 'Choose who is claiming.', 'Choose who is claiming.'));
+      return;
+    }
+    if (busy.current) return;
+    const personNow = bill.participants.find((entry) => entry.id === participantId) ?? null;
+    if (!personNow) {
+      setNotice(formatShareError('INVALID_PARTICIPANT', 'Choose who is claiming.', 'Choose who is claiming.'));
+      return;
+    }
+    const identity = resolveWebGuestSession({
+      participantId: personNow.id,
+      serverSessionId: personNow.guestSessionId,
+      storedSessionId: readStoredGuestSession(token),
+      isHost: personNow.isHost,
+      isPaid: personNow.isPaid,
+      userId: personNow.userId,
+      hostUserId: bill.participants.find((entry) => entry.isHost)?.userId ?? null,
+      viewerIsHost: bill.bill.viewerIsHost,
+    });
+    if (!identity.ok) {
+      setNotice(formatShareError(identity.code, identity.message, identity.message));
       return;
     }
     const item = bill.items.find((entry) => entry.id === itemId);
-    if (!item || !person) return;
-    const capped = capGuestClaimTwelfths({
+    if (!item) return;
+    const decision = guestClaimDecision({
       requested: twelfths,
       quantity: item.quantity,
-      participantId,
+      participantId: identity.participantId,
       claims: item.claimedBy.map((entry) => ({ participantId: entry.id, twelfths: entry.claimedTwelfths })),
     });
-    if (capped == null) return;
+    if (!decision.ok) {
+      if (decision.code !== 'UNCHANGED') setNotice(decision.message);
+      return;
+    }
     const payload = webGuestClaimPayload({
       itemId,
-      participantId,
-      guestSessionId: person.guestSessionId,
-      displayName: person.displayName,
-      twelfths: capped,
+      participantId: identity.participantId,
+      guestSessionId: identity.guestSessionId,
+      displayName: personNow.displayName,
+      twelfths: decision.twelfths,
     });
     if (!payload) {
-      setNotice('Could not update that item.');
+      setNotice(formatShareError('INVALID', 'Could not update that item.', 'Could not update that item.'));
       return;
     }
     const release = tryAcquireLocks([busy]);
@@ -248,17 +285,20 @@ export default function SharedSplitScreen() {
     beginLocalMutation(syncGate.current);
     setBusyItemId(itemId);
     setNotice(null);
+    setBill(withLocalClaim(bill, personNow, itemId, decision.twelfths));
     try {
       const next = await billShareService.mutateSharedBill(token, 'toggle_item_claim', payload);
       if (!next) {
         setBill(previous);
-        setPhase('invalid');
+        setNotice(formatShareError('INVALID', 'Could not update that item.', 'Could not update that item.'));
         return;
       }
       setBill(next);
+      const saved = next.participants.find((entry) => entry.id === identity.participantId);
+      if (saved && !saved.isHost) writeStoredGuestSession(token, saved.guestSessionId);
     } catch (error) {
       setBill(previous);
-      setNotice(error instanceof BillShareServiceError ? error.message : 'Could not update that item.');
+      setNotice(shareFailure(error, 'Could not update that item.'));
     } finally {
       release();
       finishLocalMutation(syncGate.current);
@@ -279,7 +319,7 @@ export default function SharedSplitScreen() {
       if (next) setBill(next);
     } catch (error) {
       setBill(previous);
-      setNotice(error instanceof BillShareServiceError ? error.message : 'Could not save the service split.');
+      setNotice(shareFailure(error, 'Could not save the service split.'));
     } finally {
       release();
       finishLocalMutation(syncGate.current);
@@ -323,7 +363,7 @@ export default function SharedSplitScreen() {
       setBill(next);
       setPhase('ready');
     } catch (error) {
-      setNotice(error instanceof BillShareServiceError ? error.message : 'Could not confirm your items.');
+      setNotice(shareFailure(error, 'Could not confirm your items.'));
     } finally {
       release();
       finishLocalMutation(syncGate.current);
@@ -334,6 +374,16 @@ export default function SharedSplitScreen() {
   async function setPaid(isPaid: boolean) {
     if (!bill || !participantId || !person || busy.current || confirmingRef.current) return;
     if (!canMarkSharePaid(person)) return;
+    const payload = webGuestPayPayload({
+      participantId,
+      isPaid,
+      isHost: person.isHost,
+      viewerIsHost: bill.bill.viewerIsHost,
+    });
+    if (!payload) {
+      setNotice(formatShareError('HOST_LOCKED', 'The host claims their own items.', 'The host claims their own items.'));
+      return;
+    }
     const release = tryAcquireLocks([busy], [confirmingRef]);
     if (!release) return;
     const previous = bill;
@@ -349,19 +399,16 @@ export default function SharedSplitScreen() {
       )),
     });
     try {
-      const next = await billShareService.mutateSharedBill(token, 'set_paid_status', {
-        participant_id: participantId,
-        is_paid: isPaid,
-      });
+      const next = await billShareService.mutateSharedBill(token, 'set_paid_status', payload);
       if (!next) {
         setBill(previous);
-        setPhase('invalid');
+        setNotice(formatShareError('INVALID', 'Could not update payment status.', 'Could not update payment status.'));
         return;
       }
       setBill(next);
     } catch (error) {
       setBill(previous);
-      setNotice(error instanceof BillShareServiceError ? error.message : 'Could not update payment status.');
+      setNotice(shareFailure(error, 'Could not update payment status.'));
     } finally {
       release();
       finishLocalMutation(syncGate.current);
@@ -424,27 +471,36 @@ export default function SharedSplitScreen() {
       participants: withPaidFlag(bill.participants, guestId, true, paidAt),
     });
     try {
-      const next = await billShareService.mutateSharedBill(token, 'set_paid_status', {
-        participant_id: guestId,
-        is_paid: true,
+      const payPayload = webGuestPayPayload({
+        participantId: guestId,
+        isPaid: true,
+        isHost: personRow.isHost,
+        viewerIsHost: bill.bill.viewerIsHost,
       });
+      if (!payPayload) {
+        const failure = confirmationFailure(previous, pendingPayment);
+        setBill(failure.bill);
+        setPendingPayment(failure.pending);
+        setConfirmError(formatShareError('HOST_LOCKED', 'The host claims their own items.', failure.error));
+        return;
+      }
+      const next = await billShareService.mutateSharedBill(token, 'set_paid_status', payPayload);
       if (!next) {
         const failure = confirmationFailure(previous, pendingPayment);
         setBill(failure.bill);
         setPendingPayment(failure.pending);
-        setConfirmError(failure.error);
-        setPhase('invalid');
+        setConfirmError(formatShareError('INVALID', failure.error, failure.error));
         return;
       }
       clearPendingPayment(token, guestId);
       setPendingPayment(null);
       setConfirmError(null);
       setBill(next);
-    } catch {
+    } catch (error) {
       const failure = confirmationFailure(previous, pendingPayment);
       setBill(failure.bill);
       setPendingPayment(failure.pending);
-      setConfirmError(failure.error);
+      setConfirmError(shareFailure(error, failure.error));
     } finally {
       release();
       finishLocalMutation(syncGate.current);
@@ -491,7 +547,8 @@ export default function SharedSplitScreen() {
       })),
     })),
   }) : null;
-  const summary = remoteSummary ?? localSummary;
+  const stamp = bill ? claimStamp(bill) : '';
+  const summary = settledSummary && settledSummary.stamp === stamp ? settledSummary.summary : localSummary;
   const mine = participantId ? summary?.participants.find((entry) => (
     entry.id === participantId
     || (person?.guestSessionId != null && entry.guestSessionId === person.guestSessionId)
@@ -512,15 +569,25 @@ export default function SharedSplitScreen() {
   });
   useEffect(() => {
     const receiptId = bill?.bill.id;
-    if (!receiptId || !usableToken) return;
+    if (!receiptId || !usableToken || !stamp) return;
+    const seq = ++summarySeq.current;
+    const requested = stamp;
     let cancelled = false;
     void receiptService.fetchLedgerSummary(receiptId, token).then((next) => {
-      if (!cancelled) setRemoteSummary((previous) => retainLedgerSummary(previous, next));
+      if (cancelled || seq !== summarySeq.current) return;
+      setSettledSummary((previous) => {
+        const summary = applyLedgerSummary(
+          previous && previous.stamp === requested ? previous.summary : null,
+          next,
+        );
+        if (!next || summary == null) return previous;
+        return { stamp: requested, summary };
+      });
     });
     return () => {
       cancelled = true;
     };
-  }, [bill, token, usableToken]);
+  }, [bill?.bill.id, stamp, token, usableToken]);
   const hostMode = hostConfirmMode({
     confirmed: hostConfirmed,
     selectedCount: selectedHostItems.length,
@@ -680,7 +747,12 @@ export default function SharedSplitScreen() {
                     accessibilityState={{ selected, disabled: false }}
                     disabled={false}
                     onPress={() => {
+                      if (entry.isHost && !bill.bill.viewerIsHost) {
+                        setNotice(formatShareError('HOST_LOCKED', 'The host claims their own items.', 'The host claims their own items.'));
+                        return;
+                      }
                       remember(entry.id);
+                      if (!entry.isHost) writeStoredGuestSession(token, entry.guestSessionId);
                       setNotice(null);
                     }}
                     style={[styles.pill, entry.isHost && styles.pillHost, selected && !entry.isHost && styles.pillOn, selected && entry.isHost && styles.pillHostOn]}
@@ -711,6 +783,7 @@ export default function SharedSplitScreen() {
                 </Pressable>
               </View>
             ) : null}
+            {notice ? <Text accessibilityRole="alert" style={styles.notice}>{notice}</Text> : null}
 
             <View style={styles.list}>
               {bill.items.map((item) => {
@@ -727,65 +800,70 @@ export default function SharedSplitScreen() {
                 });
                 const takenTwelfths = item.claimedBy.reduce((sum, entry) => sum + effectiveClaimTwelfths(entry.claimedTwelfths), 0);
                 const remainingTwelfths = Math.max(0, item.quantity * TWELFTHS_PER_UNIT - takenTwelfths);
+                const openToMe = Math.max(0, item.quantity * TWELFTHS_PER_UNIT - (takenTwelfths - mineTwelfths));
+                const claimRow = () => {
+                  if (!canEdit || mutating) return;
+                  if (controls.kind === 'units') {
+                    const next = mineTwelfths > 0 ? mineTwelfths - TWELFTHS_PER_UNIT : mineTwelfths + TWELFTHS_PER_UNIT;
+                    void setTwelfths(item.id, Math.max(0, next));
+                    return;
+                  }
+                  void setTwelfths(item.id, mineTwelfths > 0 ? 0 : TWELFTHS_PER_UNIT);
+                };
                 return (
-                  <Pressable
-                    key={item.id}
-                    accessibilityRole="button"
-                    disabled={!canEdit || mutating}
-                    onPress={() => {
-                      if (!canEdit) return;
-                      if (controls.kind === 'units') {
-                        const next = mineTwelfths > 0 ? mineTwelfths - TWELFTHS_PER_UNIT : mineTwelfths + TWELFTHS_PER_UNIT;
-                        void setTwelfths(item.id, Math.max(0, next));
-                        return;
-                      }
-                      void setTwelfths(item.id, mineTwelfths > 0 ? 0 : TWELFTHS_PER_UNIT);
-                    }}
-                    style={[styles.item, mine && styles.itemMine]}
-                  >
-                    <View style={styles.itemTop}>
-                      <View style={styles.itemCopy}>
-                        <Text style={styles.itemName} numberOfLines={1}>{`${item.quantity}× ${item.name}`}</Text>
-                        {item.quantity > 1 ? <Text style={styles.each}>{`${formatPence(each)} ea`}</Text> : controls.kind === 'units' ? null : (
-                          remainingTwelfths > 0 && remainingTwelfths < TWELFTHS_PER_UNIT
-                            ? <Text style={styles.each}>{unitsLeftLabel(remainingTwelfths, item.quantity)}</Text>
-                            : null
-                        )}
+                  <View key={item.id} style={[styles.item, mine && styles.itemMine]}>
+                    <View style={styles.itemStage}>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={`${item.quantity} times ${item.name}`}
+                        disabled={!canEdit || mutating}
+                        onPress={claimRow}
+                        style={styles.itemHit}
+                      />
+                      <View pointerEvents="box-none" style={styles.itemTop}>
+                        <View pointerEvents="none" style={styles.itemCopy}>
+                          <Text style={styles.itemName} numberOfLines={1}>{`${item.quantity}× ${item.name}`}</Text>
+                          {item.quantity > 1 ? <Text style={styles.each}>{`${formatPence(each)} ea`}</Text> : controls.kind === 'units' ? null : (
+                            remainingTwelfths > 0 && remainingTwelfths < TWELFTHS_PER_UNIT
+                              ? <Text style={styles.each}>{unitsLeftLabel(remainingTwelfths, item.quantity)}</Text>
+                              : null
+                          )}
+                        </View>
+                        {item.claimedBy.length > 0 ? (
+                          <View pointerEvents="none" style={styles.avatars}>
+                            {item.claimedBy.map((entry, index) => (
+                              <View key={entry.id} style={[styles.avatar, index > 0 && styles.avatarOverlap]}>
+                                <Text style={styles.avatarText}>{initials(entry.displayName)}</Text>
+                              </View>
+                            ))}
+                          </View>
+                        ) : null}
+                        {controls.showStepper && canEdit ? (
+                          <View pointerEvents="box-none" style={styles.stepper}>
+                            <Pressable accessibilityRole="button" accessibilityLabel="Release one" disabled={mutating || mineTwelfths < TWELFTHS_PER_UNIT} onPress={() => { void setTwelfths(item.id, Math.max(0, mineTwelfths - TWELFTHS_PER_UNIT)); }} style={styles.step}>
+                              <Text style={styles.stepText}>−</Text>
+                            </Pressable>
+                            <Text style={styles.stepCount}>{mineUnits}</Text>
+                            <Pressable accessibilityRole="button" accessibilityLabel="Claim one" disabled={mutating || remainingTwelfths < TWELFTHS_PER_UNIT} onPress={() => { void setTwelfths(item.id, mineTwelfths + TWELFTHS_PER_UNIT); }} style={styles.step}>
+                              <Text style={styles.stepText}>+</Text>
+                            </Pressable>
+                          </View>
+                        ) : null}
+                        {controls.showSplitToggle && canEdit ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={expandedSplitItemId === item.id ? 'Hide split' : 'Split'}
+                            onPress={() => setExpandedSplitItemId((current) => nextExpandedSplitItem(current, item.id))}
+                            style={styles.splitPill}
+                          >
+                            <Text style={styles.splitPillText}>{expandedSplitItemId === item.id ? 'Hide' : 'Split'}</Text>
+                          </Pressable>
+                        ) : null}
+                        <Text pointerEvents="none" style={styles.itemPrice}>{formatPence(item.lineTotalPence)}</Text>
                       </View>
-                      {item.claimedBy.length > 0 ? (
-                        <View style={styles.avatars}>
-                          {item.claimedBy.map((entry, index) => (
-                            <View key={entry.id} style={[styles.avatar, index > 0 && styles.avatarOverlap]}>
-                              <Text style={styles.avatarText}>{initials(entry.displayName)}</Text>
-                            </View>
-                          ))}
-                        </View>
-                      ) : null}
-                      {controls.showStepper && canEdit ? (
-                        <View style={styles.stepper}>
-                          <Pressable accessibilityRole="button" accessibilityLabel="Release one" disabled={mutating || mineTwelfths < TWELFTHS_PER_UNIT} onPress={() => { void setTwelfths(item.id, Math.max(0, mineTwelfths - TWELFTHS_PER_UNIT)); }} style={styles.step}>
-                            <Text style={styles.stepText}>−</Text>
-                          </Pressable>
-                          <Text style={styles.stepCount}>{mineUnits}</Text>
-                          <Pressable accessibilityRole="button" accessibilityLabel="Claim one" disabled={mutating || remainingTwelfths < TWELFTHS_PER_UNIT} onPress={() => { void setTwelfths(item.id, mineTwelfths + TWELFTHS_PER_UNIT); }} style={styles.step}>
-                            <Text style={styles.stepText}>+</Text>
-                          </Pressable>
-                        </View>
-                      ) : null}
-                      {controls.showSplitToggle && canEdit ? (
-                        <Pressable
-                          accessibilityRole="button"
-                          accessibilityLabel={expandedSplitItemId === item.id ? 'Hide split' : 'Split'}
-                          onPress={() => setExpandedSplitItemId((current) => nextExpandedSplitItem(current, item.id))}
-                          style={styles.splitPill}
-                        >
-                          <Text style={styles.splitPillText}>{expandedSplitItemId === item.id ? 'Hide' : 'Split'}</Text>
-                        </Pressable>
-                      ) : null}
-                      <Text style={styles.itemPrice}>{formatPence(item.lineTotalPence)}</Text>
                     </View>
                     {controls.showFractionChoices && canEdit ? (
-                      <View style={styles.fractionStrip}>
+                      <View pointerEvents="box-none" style={styles.fractionStrip}>
                         {([2, 3, 4] as const).map((parts) => {
                           const slice = fractionTwelfths(parts);
                           return (
@@ -793,8 +871,8 @@ export default function SharedSplitScreen() {
                               key={parts}
                               accessibilityRole="button"
                               accessibilityLabel={`Split 1 of ${parts}`}
-                              disabled={mutating || remainingTwelfths < slice}
-                              onPress={() => { void setTwelfths(item.id, mineTwelfths + slice); }}
+                              disabled={mutating || slice > openToMe || slice === mineTwelfths}
+                              onPress={() => { void setTwelfths(item.id, slice); }}
                               style={styles.fraction}
                             >
                               <Text style={styles.fractionText}>{`1/${parts}`}</Text>
@@ -806,7 +884,7 @@ export default function SharedSplitScreen() {
                         </Pressable>
                       </View>
                     ) : null}
-                  </Pressable>
+                  </View>
                 );
               })}
               {(() => {
@@ -1064,31 +1142,95 @@ function cleanGuestName(raw: string) {
 }
 
 function storageKey(token: string) {
-  return `velor.share.participant.${token}`;
+  return guestParticipantStorageKey(token);
 }
 
-function readStoredParticipant(token: string) {
+function readStoredValue(key: string) {
   if (typeof window === 'undefined') return null;
   try {
-    return window.localStorage.getItem(storageKey(token)) ?? window.sessionStorage.getItem(storageKey(token));
+    return window.localStorage.getItem(key) ?? window.sessionStorage.getItem(key);
   } catch {
     return null;
   }
 }
 
-function writeStoredParticipant(token: string, id: string | null) {
+function writeStoredValue(key: string, id: string | null) {
   if (typeof window === 'undefined') return;
   try {
     if (!id) {
-      window.localStorage.removeItem(storageKey(token));
-      window.sessionStorage.removeItem(storageKey(token));
+      window.localStorage.removeItem(key);
+      window.sessionStorage.removeItem(key);
       return;
     }
-    window.localStorage.setItem(storageKey(token), id);
-    window.sessionStorage.setItem(storageKey(token), id);
+    window.localStorage.setItem(key, id);
+    window.sessionStorage.setItem(key, id);
   } catch {
     // Private browsing can reject storage. The choice still lasts for this view.
   }
+}
+
+function readStoredParticipant(token: string) {
+  return readStoredValue(storageKey(token));
+}
+
+function writeStoredParticipant(token: string, id: string | null) {
+  writeStoredValue(storageKey(token), id);
+}
+
+function readStoredGuestSession(token: string) {
+  return readStoredValue(guestSessionStorageKey(token));
+}
+
+function writeStoredGuestSession(token: string, id: string | null) {
+  writeStoredValue(guestSessionStorageKey(token), id);
+}
+
+function claimStamp(bill: SharedBill): string {
+  const claims = bill.items.map((item) => (
+    `${item.id}:${item.claimedBy.map((entry) => `${entry.id}:${entry.claimedTwelfths ?? 'n'}`).join(',')}`
+  )).join('|');
+  const people = bill.participants.map((entry) => (
+    `${entry.id}:${entry.isPaid ? 1 : 0}:${entry.guestSessionId ?? ''}`
+  )).join('|');
+  return `${bill.bill.id}:${bill.bill.serviceChargePence}:${bill.bill.serviceAssignment}:${claims}:${people}`;
+}
+
+function withLocalClaim(bill: SharedBill, person: SharedBill['participants'][number], itemId: string, twelfths: number): SharedBill {
+  return {
+    ...bill,
+    items: bill.items.map((item) => {
+      if (item.id !== itemId) return item;
+      const next = claimsAfterGuestEdit(
+        item.claimedBy.map((entry) => ({ participantId: entry.id, twelfths: entry.claimedTwelfths })),
+        person.id,
+        twelfths,
+      );
+      const byId = new Map(item.claimedBy.map((entry) => [entry.id, entry]));
+      return {
+        ...item,
+        claimedBy: next.map((claim) => {
+          const existing = byId.get(claim.participantId);
+          if (existing) return { ...existing, claimedTwelfths: claim.twelfths };
+          return {
+            id: person.id,
+            displayName: person.displayName,
+            userId: person.userId,
+            isHost: person.isHost,
+            claimedTwelfths: claim.twelfths,
+          };
+        }),
+      };
+    }),
+  };
+}
+
+function applyLedgerSummary<T>(previous: T | null, next: T | null): T | null {
+  return retainLedgerSummary(previous, next);
+}
+
+function shareFailure(error: unknown, fallback: string): string {
+  if (error instanceof BillShareServiceError) return formatShareError(error.code, error.message, fallback);
+  return formatShareError(null, '', fallback);
 }
 
 const styles = StyleSheet.create({
@@ -1181,9 +1323,11 @@ const styles = StyleSheet.create({
     borderColor: '#1E2230',
     overflow: 'hidden',
   },
-  item: { paddingHorizontal: 14, paddingVertical: 10, minHeight: 52, gap: 6, borderBottomWidth: 1, borderBottomColor: 'rgba(255,255,255,0.07)' },
+  item: { position: 'relative', paddingHorizontal: 14, paddingVertical: 10, minHeight: 52, gap: 6, borderBottomWidth: 1, borderBottomColor: 'rgba(255,255,255,0.07)' },
+  itemStage: { position: 'relative', minHeight: 32 },
+  itemHit: { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, zIndex: 0 },
   itemMine: { backgroundColor: 'rgba(129, 140, 248, 0.08)' },
-  itemTop: { flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12 },
+  itemTop: { flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12, zIndex: 1 },
   itemNameRow: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8 },
   itemName: { color: '#FAFAFA', fontSize: 15, lineHeight: 18, fontWeight: '600' },
   itemCopy: { flex: 1, minWidth: 0 },
@@ -1294,7 +1438,15 @@ const styles = StyleSheet.create({
   },
   paidTitle: { color: '#34D399', fontSize: 15, fontWeight: '700' },
   undo: { color: '#A1A1AA', fontSize: 13, fontWeight: '600' },
-  notice: { color: '#F87171', fontSize: 13, lineHeight: 18 },
+  notice: {
+    color: '#FECACA',
+    backgroundColor: 'rgba(248, 113, 113, 0.12)',
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    fontSize: 13,
+    lineHeight: 18,
+  },
   allSettled: {
     color: '#2EE59D',
     fontSize: 13,

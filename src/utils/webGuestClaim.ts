@@ -103,16 +103,21 @@ export function guestLedgerTicks(twelfths: number): number | null {
 
 export type GuestClaimRejection = 'invalid_participant' | 'invalid_guest' | 'invalid_share';
 
-/** Why this claim would raise Postgres 22023. Null means the RPC can accept it. */
+/**
+ * Why this claim would raise Postgres 22023. Null means the RPC can accept it.
+ * A missing session is not a rejection: the share token and unpaid participant
+ * id are enough, and the server backfills guest_session_id.
+ */
 export function guestClaimRejection(input: {
-  guestSessionId: string;
+  guestSessionId?: string | null;
   participantId: string;
   quantity: number;
   requestedTwelfths: number;
   claims: readonly GuestFractionClaim[];
 }): GuestClaimRejection | null {
   if (!isGuestSessionUuid(input.participantId)) return 'invalid_participant';
-  if (!isGuestSessionUuid(input.guestSessionId)) return 'invalid_guest';
+  const session = input.guestSessionId?.trim() ?? '';
+  if (session && !isGuestSessionUuid(session)) return 'invalid_guest';
   const requested = Math.trunc(input.requestedTwelfths);
   if (!Number.isInteger(input.requestedTwelfths) || requested < 0 || requested > 2400) return 'invalid_share';
   if (requested > guestClaimRoom(input)) return 'invalid_share';
@@ -120,4 +125,109 @@ export function guestClaimRejection(input: {
   const capacityTicks = Math.max(1, Math.trunc(input.quantity) || 1) * TICKS_PER_UNIT;
   if (ticks != null && ticks > capacityTicks) return 'invalid_share';
   return null;
+}
+
+export type WebGuestIdentity =
+  | { ok: true; participantId: string; guestSessionId: string | null }
+  | { ok: false; code: 'HOST_LOCKED' | 'ALREADY_PAID' | 'INVALID_PARTICIPANT'; message: string };
+
+/**
+ * The session the claim RPC will accept for this seat.
+ * The server's guest_session_id wins over localStorage. An empty store is
+ * fine. A host or paid seat cannot be claimed from an anonymous browser.
+ */
+export function resolveWebGuestSession(input: {
+  participantId: string | null;
+  serverSessionId?: string | null;
+  storedSessionId?: string | null;
+  isHost: boolean;
+  isPaid: boolean;
+  userId?: string | null;
+  hostUserId?: string | null;
+  viewerIsHost?: boolean;
+}): WebGuestIdentity {
+  const participantId = input.participantId?.trim() ?? '';
+  if (!isGuestSessionUuid(participantId)) {
+    return { ok: false, code: 'INVALID_PARTICIPANT', message: 'Choose who is claiming.' };
+  }
+  const userId = input.userId?.trim() ?? '';
+  const hostId = input.hostUserId?.trim() ?? '';
+  const hostSeat = input.isHost || (userId !== '' && hostId !== '' && userId === hostId);
+  if (hostSeat && !input.viewerIsHost) {
+    return { ok: false, code: 'HOST_LOCKED', message: 'The host claims their own items.' };
+  }
+  if (!hostSeat && input.isPaid) {
+    return { ok: false, code: 'ALREADY_PAID', message: 'This share is already marked paid.' };
+  }
+  if (hostSeat) return { ok: true, participantId, guestSessionId: null };
+  const server = input.serverSessionId?.trim() ?? '';
+  const stored = input.storedSessionId?.trim() ?? '';
+  const guestSessionId = isGuestSessionUuid(server) ? server : (isGuestSessionUuid(stored) ? stored : null);
+  return { ok: true, participantId, guestSessionId };
+}
+
+export type GuestClaimDecision =
+  | { ok: true; twelfths: number }
+  | { ok: false; code: 'UNCHANGED' | 'FULL' | 'INVALID'; message: string };
+
+/** Absolute twelfths to save. UNCHANGED is a no-op. FULL is an inline error. */
+export function guestClaimDecision(input: {
+  requested: number;
+  quantity: number;
+  participantId: string;
+  claims: readonly GuestFractionClaim[];
+}): GuestClaimDecision {
+  const requested = Math.trunc(input.requested);
+  if (!Number.isFinite(requested)) {
+    return { ok: false, code: 'INVALID', message: 'Could not update that item. (INVALID)' };
+  }
+  const capped = capGuestClaimTwelfths({ ...input, requested });
+  if (capped == null) {
+    const room = guestClaimRoom(input);
+    const mine = input.claims.find((claim) => claim.participantId === input.participantId);
+    const current = mine ? occupiedTwelfths(mine.twelfths, input.quantity) : 0;
+    if (requested > 0 && current === 0 && room <= 0) {
+      return { ok: false, code: 'FULL', message: 'That item is already claimed. (INVALID)' };
+    }
+    return { ok: false, code: 'UNCHANGED', message: '' };
+  }
+  return { ok: true, twelfths: capped };
+}
+
+export function claimsAfterGuestEdit(
+  claims: readonly GuestFractionClaim[],
+  participantId: string,
+  twelfths: number,
+): GuestFractionClaim[] {
+  const rest = claims.filter((claim) => claim.participantId !== participantId);
+  if (twelfths <= 0) return rest;
+  return [...rest, { participantId, twelfths }];
+}
+
+/** Null refuses a host seat so an anonymous browser cannot mark the host paid. */
+export function webGuestPayPayload(input: {
+  participantId: string;
+  isPaid: boolean;
+  isHost: boolean;
+  viewerIsHost?: boolean;
+}): { participant_id: string; is_paid: boolean } | null {
+  if (!isGuestSessionUuid(input.participantId)) return null;
+  if (input.isHost && !input.viewerIsHost) return null;
+  return { participant_id: input.participantId.trim(), is_paid: input.isPaid === true };
+}
+
+/** Inline banner text. Always includes a machine code. */
+export function formatShareError(code: string | null | undefined, message: string, fallback: string): string {
+  const safeCode = code && /^[A-Z0-9_]{2,40}$/.test(code) ? code : 'FAILED';
+  const text = message.trim() || fallback;
+  if (text.includes(`(${safeCode})`)) return text;
+  return `${text} (${safeCode})`;
+}
+
+export function guestParticipantStorageKey(token: string): string {
+  return `velor.share.participant.${token}`;
+}
+
+export function guestSessionStorageKey(token: string): string {
+  return `velor.share.guest-session.${token}`;
 }
