@@ -27,7 +27,8 @@ import { mapErrorToUserMessage } from '@/utils/errorMapper';
 import { logger } from '@/utils/logger';
 import { formatPence, toMinorUnits } from '@/utils/money';
 import { maskPhoneNumber } from '@/utils/phone';
-import { calculateNetBalances, deriveGroupLedgerStatus, latestZeroBalanceAt, partitionGroupReceipts, receiptProgressLabel, simplifyDebts, type GroupLedgerStatus, type SimplifiedTransfer } from '@/utils/settlements';
+import { deriveGroupSettlementState, groupSettlementLabel, historyReceiptBadge, settlementFromStoredReceipt, type GroupSettlementState, type ReceiptSettlementState, type StoredSettlementLine } from '@/utils/receiptSettlementState';
+import { calculateNetBalances, deriveGroupLedgerStatus, latestZeroBalanceAt, partitionGroupReceipts, simplifyDebts, type GroupLedgerStatus, type SimplifiedTransfer } from '@/utils/settlements';
 
 type GroupReceipt = Receipt & {
   restaurant_name?: string | null;
@@ -133,6 +134,7 @@ export default function GroupLedgerScreen() {
   const [groupName, setGroupName] = useState('Group');
   const [createdBy, setCreatedBy] = useState<string | null>(null);
   const [receipts, setReceipts] = useState<GroupReceipt[]>([]);
+  const [lineItems, setLineItems] = useState<StoredSettlementLine[]>([]);
   const [splits, setSplits] = useState<ReceiptSplit[]>([]);
   const [settlements, setSettlements] = useState<Settlement[]>([]);
   const [members, setMembers] = useState<GroupMemberProfile[]>([]);
@@ -171,6 +173,7 @@ export default function GroupLedgerScreen() {
     if (!groupId || !GROUP_ID.test(groupId)) {
       setMissing(true);
       setReceipts([]);
+      setLineItems([]);
       setSplits([]);
       setSettlements([]);
       setMembers([]);
@@ -182,6 +185,7 @@ export default function GroupLedgerScreen() {
     if (!supabase) {
       setMissing(true);
       setReceipts([]);
+      setLineItems([]);
       setSplits([]);
       setSettlements([]);
       setMembers([]);
@@ -210,6 +214,7 @@ export default function GroupLedgerScreen() {
       if (!groupResult.data) {
         setMissing(true);
         setReceipts([]);
+        setLineItems([]);
         setSplits([]);
         setSettlements([]);
         setMembers([]);
@@ -220,6 +225,7 @@ export default function GroupLedgerScreen() {
       setGroupName(typeof groupResult.data.name === 'string' && groupResult.data.name.trim() ? groupResult.data.name : 'Group');
       setCreatedBy(typeof groupResult.data.created_by === 'string' ? groupResult.data.created_by : null);
       setReceipts(ledger.receipts as GroupReceipt[]);
+      setLineItems(ledger.items);
       setSplits(ledger.splits);
       setSettlements(ledger.settlements);
       setMembers(memberList);
@@ -313,6 +319,27 @@ export default function GroupLedgerScreen() {
     }
   }, [receipts, splits, settlements, memberIds]);
   const transfers = useMemo(() => simplifyDebts(balances), [balances]);
+  const settlementByReceipt = useMemo(() => {
+    const map = new Map<string, ReceiptSettlementState>();
+    for (const receipt of rowsOf(receipts)) {
+      map.set(receipt.id, settlementFromStoredReceipt({
+        totalAmount: Number(receipt.total_amount || 0),
+        grandTotalPence: receipt.grand_total_pence,
+        hostId: receipt.host_id,
+        payerId: receipt.paid_by ?? receipt.host_id,
+        payerName: 'Host',
+        items: lineItems.filter((line) => line.receiptId === receipt.id),
+        claims: rowsOf(splits)
+          .filter((split) => split.receipt_id === receipt.id)
+          .map((split) => ({ userId: split.user_id, itemIds: split.item_ids })),
+      }));
+    }
+    return map;
+  }, [lineItems, receipts, splits]);
+  const groupSettlement = useMemo(
+    () => deriveGroupSettlementState([...settlementByReceipt.values()]),
+    [settlementByReceipt],
+  );
   const groupStatus = useMemo(() => {
     try {
       return deriveGroupLedgerStatus({
@@ -638,6 +665,11 @@ export default function GroupLedgerScreen() {
     setShowAllSettledReceipts((showAll) => !showAll);
   }
 
+  function receiptStatusLabel(receiptId: string) {
+    const state = settlementByReceipt.get(receiptId);
+    return state ? historyReceiptBadge(state).label : 'Unclaimed';
+  }
+
   function renderReceiptRow(item: GroupReceipt, index: number) {
     const name = receiptName(item);
     return (
@@ -658,7 +690,7 @@ export default function GroupLedgerScreen() {
               <Text style={styles.receiptName} numberOfLines={1} ellipsizeMode="tail">{name}</Text>
             </View>
             <Text style={styles.receiptMeta} numberOfLines={1}>
-              {receiptWhen(item.created_at)} · {receiptProgressLabel(item, splitReceiptIds.has(item.id))}
+              {receiptWhen(item.created_at)} · {receiptStatusLabel(item.id)}
             </Text>
           </View>
           <MoneyText amountMinor={toMinorUnits(Number(item.total_amount || 0))} size="md" color={theme.colors.textPrimary} />
@@ -669,8 +701,8 @@ export default function GroupLedgerScreen() {
   }
 
   const settleOpen = groupStatus.kind === 'balances_owed';
-  const settleDone = groupStatus.kind === 'settled';
-  const heroTone: VelorTone = groupStatus.kind === 'settled'
+  const settleDone = groupSettlement.groupStatus === 'all_settled';
+  const heroTone: VelorTone = groupSettlement.groupStatus === 'all_settled'
     ? 'mint'
     : groupStatus.kind === 'balances_owed' && groupStatus.userNetBalanceMinor < 0
       ? 'amber'
@@ -734,7 +766,7 @@ export default function GroupLedgerScreen() {
             <MoneyText amountMinor={totalSpendMinor} size="hero" splitDecimals />
             <PersonalStanding balance={personalStanding} />
             <View style={styles.heroPill}>
-              <GroupHeroPill status={groupStatus} />
+              <GroupSettlementPill settlement={groupSettlement} />
             </View>
           </BrushedHeroCard>
 
@@ -1177,40 +1209,14 @@ function PersonalStanding({ balance }: { balance: GroupNetBalance }) {
       </View>
     );
   }
-  return (
-    <View style={[styles.standingPill, styles.standingSettled]}>
-      <Text style={styles.standingText}>All settled up</Text>
-    </View>
-  );
+  return null;
 }
 
-function GroupHeroPill({ status }: { status: GroupLedgerStatus }) {
-  switch (status.kind) {
-    case 'empty':
-      return <StatusPill variant="neutral" label="No bills yet" />;
-    case 'needs_split':
-      return (
-        <StatusPill
-          variant="warning"
-          label={`${status.unsplitActiveCount} ${status.unsplitActiveCount === 1 ? 'bill' : 'bills'} to split`}
-        />
-      );
-    case 'settled':
-      return <StatusPill variant="positive" label="All settled up" />;
-    case 'balances_owed':
-      if (status.userNetBalanceMinor > 0) {
-        return <StatusPill variant="positive" label={`You are owed ${formatPence(status.userNetBalanceMinor)}`} />;
-      }
-      if (status.userNetBalanceMinor < 0) {
-        return <StatusPill variant="warning" label={`You owe ${formatPence(Math.abs(status.userNetBalanceMinor))}`} />;
-      }
-      return (
-        <StatusPill
-          variant="warning"
-          label={`${status.transferCount} ${status.transferCount === 1 ? 'balance' : 'balances'} open`}
-        />
-      );
-  }
+function GroupSettlementPill({ settlement }: { settlement: GroupSettlementState }) {
+  const label = groupSettlementLabel(settlement);
+  if (settlement.groupStatus === 'all_settled') return <StatusPill variant="positive" label={label} />;
+  if (settlement.groupStatus === 'empty') return <StatusPill variant="neutral" label={label} />;
+  return <StatusPill variant="warning" label={label} />;
 }
 
 const styles = StyleSheet.create({

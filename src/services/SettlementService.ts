@@ -1,5 +1,6 @@
 import { supabase } from '@/lib/supabase';
 import { logger } from '@/utils/logger';
+import { parseStoredLine, type StoredSettlementLine } from '@/utils/receiptSettlementState';
 import type {
   Receipt,
   ReceiptSplit,
@@ -15,6 +16,7 @@ export type GroupLedgerData = {
   receipts: Receipt[];
   splits: ReceiptSplit[];
   settlements: Settlement[];
+  items: StoredSettlementLine[];
 };
 
 export type RecordSettlementParams = {
@@ -100,11 +102,16 @@ class SettlementService {
       const splitRows = splitsResult.error
         ? await loadSplitsForReceipts(client, (receiptsResult.data ?? []) as { id?: unknown }[])
         : ((splitsResult.data ?? []) as unknown[]);
+      const receiptIds = ((receiptsResult.data ?? []) as { id?: unknown }[]).flatMap((receipt) => (
+        typeof receipt?.id === 'string' && receipt.id ? [receipt.id] : []
+      ));
+      const items = await loadLedgerLines(client, receiptIds);
 
       return {
         receipts: (receiptsResult.data ?? []) as Receipt[],
         splits: splitRows.map((row) => parseSplit(row)),
         settlements: ((settlementsResult.data ?? []) as unknown[]).map((row) => parseSettlement(row)),
+        items,
       };
     } catch (error) {
       throw asSettlementError(error, 'FETCH_FAILED', 'Could not load group balances.');
@@ -159,6 +166,24 @@ class SettlementService {
 }
 
 export const settlementService = new SettlementService();
+
+async function loadLedgerLines(client: NonNullable<typeof supabase>, receiptIds: readonly string[]): Promise<StoredSettlementLine[]> {
+  if (receiptIds.length === 0) return [];
+  try {
+    const { data, error } = await client
+      .from('items')
+      .select('id, receipt_id, price, quantity, line_total_pence, total_ticks, claimed_ticks, split_mode')
+      .in('receipt_id', receiptIds);
+    if (error) throw error;
+    return (data ?? []).flatMap((row) => {
+      const line = parseStoredLine(row);
+      return line ? [line] : [];
+    });
+  } catch {
+    logger.error('SettlementService', { code: 'ITEMS_FAILED' });
+    return [];
+  }
+}
 
 async function loadSplitsForReceipts(client: NonNullable<typeof supabase>, receipts: { id?: unknown }[]) {
   const ids = receipts.flatMap((receipt) => (typeof receipt.id === 'string' && receipt.id ? [receipt.id] : []));

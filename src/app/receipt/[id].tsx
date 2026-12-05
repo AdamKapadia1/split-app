@@ -40,8 +40,10 @@ import { allocateUnitMinor, canSettleBill } from '@/utils/receiptLedger';
 import {
   applyConfirmFooter,
   confirmItemsSuccessMessage,
-  deriveConfirmItemsPhase,
+  buildHostSelectionFingerprint,
+  confirmPhaseFromFingerprint,
   deriveReceiptSettlementState,
+  hostSelectedPenceFromFingerprint,
   receiptDetailSettlementInput,
   resolvedLineTotalCents,
 } from '@/utils/receiptSettlementState';
@@ -142,7 +144,6 @@ export default function ReceiptLedgerScreen() {
   const [isLoading, setIsLoading] = useState(Boolean(receiptId));
   const [notFound, setNotFound] = useState(!receiptId);
   const [selectedItemIds, setSelectedItemIds] = useState<Set<string>>(new Set());
-  const [hostConfirmedAt, setHostConfirmedAt] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [confirmNotice, setConfirmNotice] = useState<string | null>(null);
   const [confirmError, setConfirmError] = useState<string | null>(null);
@@ -157,7 +158,7 @@ export default function ReceiptLedgerScreen() {
   const [signedUrl, setSignedUrl] = useState<string | null>(null);
   const [viewerError, setViewerError] = useState<string | null>(null);
   const [viewerLoading, setViewerLoading] = useState(false);
-  const [confirmedItemIds, setConfirmedItemIds] = useState<string[]>([]);
+  const [confirmedFingerprint, setConfirmedFingerprint] = useState<string | null>(null);
   const [adjustMode, setAdjustMode] = useState<'add' | 'edit' | null>(null);
   const [draftName, setDraftName] = useState('');
   const [draftPrice, setDraftPrice] = useState('');
@@ -255,13 +256,14 @@ export default function ReceiptLedgerScreen() {
       }
     }
 
-    async function loadHostClaims(hostId: string) {
+    async function loadHostClaims(hostId: string, receiptItems: Item[]) {
       try {
         const hostClaims = await billShareService.fetchHostClaims(id);
         if (!isCurrent() || !hostClaims) return;
         setHostDisplayName(hostClaims.hostDisplayName);
-        setHostConfirmedAt(hostClaims.hostConfirmedAt);
-        setConfirmedItemIds([...hostClaims.claimedItemIds].sort());
+        setConfirmedFingerprint(hostClaims.hostConfirmedAt
+          ? buildHostSelectionFingerprint(hostSelectionSlices(receiptItems, hostClaims.claimedItemIds))
+          : null);
         if (suspendSelection.current) return;
         const nextSelected = new Set(hostClaims.claimedItemIds);
         selectedItemRef.current = nextSelected;
@@ -298,7 +300,7 @@ export default function ReceiptLedgerScreen() {
         setClaims({});
         setPaidById(null);
         setActiveMemberId(null);
-        await loadHostClaims(data.receipt.host_id);
+        await loadHostClaims(data.receipt.host_id, data.items);
         await loadShare(data.receipt.host_id);
         const summary = await receiptService.fetchLedgerSummary(id, shareTokenRef.current);
         if (isCurrent()) setRemoteSummary(summary);
@@ -334,7 +336,7 @@ export default function ReceiptLedgerScreen() {
         setPaidById(null);
         setActiveMemberId(null);
       }
-      await loadHostClaims(data.receipt.host_id);
+      await loadHostClaims(data.receipt.host_id, data.items);
       await loadShare(data.receipt.host_id);
       const summary = await receiptService.fetchLedgerSummary(id, shareTokenRef.current);
       if (isCurrent()) setRemoteSummary(summary);
@@ -385,8 +387,6 @@ export default function ReceiptLedgerScreen() {
         setRemoteSummary(summary);
         if (!hostClaims) return;
         setHostDisplayName(hostClaims.hostDisplayName);
-        setHostConfirmedAt(hostClaims.hostConfirmedAt);
-        setConfirmedItemIds([...hostClaims.claimedItemIds].sort());
         if (suspendSelection.current) return;
         const nextSelected = new Set(hostClaims.claimedItemIds);
         selectedItemRef.current = nextSelected;
@@ -504,6 +504,9 @@ export default function ReceiptLedgerScreen() {
         selected: selectedItemRef.current.has(item.id),
       };
     }));
+    const confirmedSelectionFingerprint = buildHostSelectionFingerprint(
+      hostSelectionSlices(receiptData.items ?? [], selectedItemRef.current),
+    );
     if (selectedItemRef.current.size > 0 && writes.length === 0) {
       const message = 'Choose an item before confirming.';
       setConfirmError(message);
@@ -522,10 +525,9 @@ export default function ReceiptLedgerScreen() {
       }
       const next = new Set(state.claimedItemIds);
       selectedItemRef.current = next;
-      setConfirmedItemIds([...next].sort());
       suspendSelection.current = false;
       setSelectedItemIds(next);
-      setHostConfirmedAt(state.hostConfirmedAt ?? new Date().toISOString());
+      setConfirmedFingerprint(confirmedSelectionFingerprint);
       setHostDisplayName(state.hostDisplayName);
       try {
         const token = shareTokenRef.current;
@@ -742,7 +744,6 @@ export default function ReceiptLedgerScreen() {
   const { receipt } = receiptData;
   const items = Array.isArray(receiptData.items) ? receiptData.items : [];
   const liveParticipants = sharedOverlay && Array.isArray(sharedOverlay.participants) ? sharedOverlay.participants : [];
-  const isGroup = Boolean(receipt.group_id);
   const people = members.map((member) => toAssignee(member));
   const merchantName = receipt.restaurant_name || receipt.merchant_name || 'Ledger';
   const receiptDate = new Date(receipt.created_at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
@@ -755,23 +756,16 @@ export default function ReceiptLedgerScreen() {
   const viewerIsHost = session?.user.id === receipt.host_id;
   const hostPreviewIds = viewerIsHost ? [...selectedItemIds] : [];
   const hostParticipantId = sharedOverlay?.participants.find((person) => person.isHost)?.id ?? receipt.host_id;
-  const hostHasConfirmed = Boolean(hostConfirmedAt ?? sharedOverlay?.bill.hostConfirmedAt);
-  const overlayHostKey = (sharedOverlay?.items ?? [])
-    .filter((item) => item.claimedBy.some((person) => person.isHost))
-    .map((item) => item.id)
-    .sort()
-    .join(',');
-  const confirmedSelection = hostHasConfirmed || !isGroup
-    ? [...confirmedItemIds].sort().join(',')
-    : overlayHostKey;
-  const previewSelection = [...hostPreviewIds].sort().join(',');
-  const selectionDirty = previewSelection !== confirmedSelection;
-  const confirmPhase = deriveConfirmItemsPhase({
+  const currentFingerprint = buildHostSelectionFingerprint(
+    viewerIsHost ? hostSelectionSlices(items, selectedItemIds) : [],
+  );
+  const confirmPhase = confirmPhaseFromFingerprint({
     saving: confirming,
     failed: confirmError != null,
-    confirmed: hostHasConfirmed,
-    dirty: selectionDirty,
+    confirmedFingerprint,
+    currentFingerprint,
   });
+  const selectionPence = hostSelectedPenceFromFingerprint(currentFingerprint);
   const payerName = publicHostLabel(hostDisplayName);
   const settlement = deriveReceiptSettlementState(receiptDetailSettlementInput({
     totalAmount: Number(receipt.total_amount || 0),
@@ -923,7 +917,7 @@ export default function ReceiptLedgerScreen() {
     selectedCount: hostPreviewIds.length,
     hasUnconfirmedChanges: viewerIsHost && confirmPhase !== 'confirmed' && (hostPreviewIds.length > 0 || confirmPhase === 'saving'),
     shareLinkShared: shareEnabled,
-    confirmAmountLabel: formatPence(confirmShare.totalPence),
+    confirmAmountLabel: formatPence(selectionPence > 0 ? selectionPence : confirmShare.totalPence),
     adjustmentPreview: confirmShare.subtitle,
     viewerIsHost,
     needsReview,
@@ -931,7 +925,7 @@ export default function ReceiptLedgerScreen() {
   const footerButtons = applyConfirmFooter({
     buttons: footerState.buttons,
     phase: confirmPhase,
-    amountLabel: formatPence(confirmShare.totalPence),
+    amountLabel: formatPence(selectionPence > 0 ? selectionPence : confirmShare.totalPence),
     amountLeftCents: settlement.amountLeftCents,
     viewerIsHost,
     archived: headerSettled,
@@ -1426,7 +1420,7 @@ export default function ReceiptLedgerScreen() {
                     showConfirmNotice(confirmItemsSuccessMessage(confirmShare.totalPence, settlement.unclaimedCents));
                     return;
                   }
-                  void confirmHostItems(confirmShare.totalPence, settlement.unclaimedCents);
+                  void confirmHostItems(selectionPence > 0 ? selectionPence : confirmShare.totalPence, settlement.unclaimedCents);
                   return;
                 }
                 if (button.id === 'share') {
@@ -1609,6 +1603,15 @@ function toAssignee(member: GroupMemberProfile): Assignee {
     id: member.userId,
     name: member.fullName,
   };
+}
+
+function hostSelectionSlices(receiptItems: readonly Item[], selected: ReadonlySet<string> | readonly string[]) {
+  const ids = selected instanceof Set ? selected : new Set(selected);
+  return receiptItems.filter((item) => ids.has(item.id)).map((item) => ({
+    itemId: item.id,
+    ticks: itemTotalTicks(item),
+    pence: resolvedLineTotalCents(item.line_total_pence, Number(item.price) || 0, Number(item.quantity) || 1),
+  }));
 }
 
 function lineMinor(item: Item) {

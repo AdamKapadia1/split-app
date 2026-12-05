@@ -13,6 +13,13 @@ import {
 import { logger } from '@/utils/logger';
 import { toE164 } from '@/utils/phone';
 import {
+  deriveGroupSettlementState,
+  parseStoredLine,
+  settlementFromStoredReceipt,
+  type GroupSettlementState,
+  type StoredSettlementLine,
+} from '@/utils/receiptSettlementState';
+import {
   deriveGroupLedgerStatus,
   type GroupLedgerReceiptInput,
   type GroupLedgerStatus,
@@ -43,8 +50,9 @@ export type GroupBalanceSummary = {
   /** Receipts linked to this group. Mirrors `status.receiptCount`. */
   receiptCount: number;
   userNetBalanceMinor: number;
-  /** Sole settled/empty/open classification for this group. */
+  /** Cash-ledger classification. Hero copy uses `settlement`, not `status.kind === 'settled'`. */
   status: GroupLedgerStatus;
+  settlement: GroupSettlementState;
 };
 
 export type AccountProfile = {
@@ -261,11 +269,11 @@ class GroupService {
           .from('group_members')
           .select('group_id, user_id, role, joined_at, profiles(id, email, full_name)')
           .in('group_id', ids),
-        client.from('receipts').select('id, group_id, paid_by, created_at, settled_at, status').in('group_id', ids),
+        client.from('receipts').select('id, group_id, host_id, paid_by, total_amount, grand_total_pence, created_at, settled_at, status').in('group_id', ids),
         client.from('settlements').select('group_id, from_user_id, to_user_id, amount_minor, voided_at, created_at').in('group_id', ids),
         client
           .from('receipt_splits')
-          .select('receipt_id, user_id, amount_minor, receipts!inner(group_id)')
+          .select('receipt_id, user_id, amount_minor, item_ids, receipts!inner(group_id)')
           .in('receipts.group_id', ids),
       ]);
 
@@ -283,13 +291,26 @@ class GroupService {
         if (receiptIds.length === 0) {
           splitRows = [];
         } else {
-          const fallback = await client.from('receipt_splits').select('receipt_id, user_id, amount_minor').in('receipt_id', receiptIds);
+          const fallback = await client.from('receipt_splits').select('receipt_id, user_id, amount_minor, item_ids').in('receipt_id', receiptIds);
           if (fallback.error) throw fallback.error;
           splitRows = (fallback.data ?? []) as unknown[];
         }
       }
 
-      return buildBalanceSummaries(ids, userId, (membersResult.data ?? []) as unknown[], receipts, (settlementsResult.data ?? []) as unknown[], splitRows);
+      const receiptIds = receipts.flatMap((row) => {
+        const id = row && typeof row === 'object' ? text((row as { id?: unknown }).id) : '';
+        return id ? [id] : [];
+      });
+      const lineItems = await loadGroupLines(client, receiptIds);
+      return buildBalanceSummaries(
+        ids,
+        userId,
+        (membersResult.data ?? []) as unknown[],
+        receipts,
+        (settlementsResult.data ?? []) as unknown[],
+        splitRows,
+        lineItems,
+      );
     } catch (error) {
       throw asGroupError(error);
     }
@@ -550,6 +571,7 @@ function buildBalanceSummaries(
   receiptRows: unknown[],
   settlementRows: unknown[],
   splitRows: unknown[],
+  lineItems: readonly StoredSettlementLine[],
 ): GroupBalanceSummary[] {
   const membersByGroup = new Map<string, RankedSummaryMember[]>();
   for (const raw of memberRows) {
@@ -572,9 +594,20 @@ function buildBalanceSummaries(
 
   const receiptGroup = new Map<string, string>();
   const receiptsByGroup = new Map<string, GroupLedgerReceiptInput[]>();
+  const receiptFacts = new Map<string, { hostId: string | null; payerId: string | null; totalAmount: number; grandTotalPence: number | null }>();
   for (const raw of receiptRows) {
     if (!raw || typeof raw !== 'object') continue;
-    const row = raw as { id?: unknown; group_id?: unknown; paid_by?: unknown; created_at?: unknown; settled_at?: unknown; status?: unknown };
+    const row = raw as {
+      id?: unknown;
+      group_id?: unknown;
+      host_id?: unknown;
+      paid_by?: unknown;
+      total_amount?: unknown;
+      grand_total_pence?: unknown;
+      created_at?: unknown;
+      settled_at?: unknown;
+      status?: unknown;
+    };
     const id = text(row.id);
     const groupId = text(row.group_id);
     if (!id || !groupId) continue;
@@ -588,6 +621,20 @@ function buildBalanceSummaries(
       status: text(row.status) || null,
     });
     receiptsByGroup.set(groupId, bucket);
+    const grand = typeof row.grand_total_pence === 'number' && Number.isFinite(row.grand_total_pence)
+      ? Math.trunc(row.grand_total_pence)
+      : null;
+    const totalAmount = typeof row.total_amount === 'number'
+      ? row.total_amount
+      : typeof row.total_amount === 'string'
+        ? Number(row.total_amount)
+        : 0;
+    receiptFacts.set(id, {
+      hostId: text(row.host_id) || null,
+      payerId: text(row.paid_by) || text(row.host_id) || null,
+      totalAmount: Number.isFinite(totalAmount) ? totalAmount : 0,
+      grandTotalPence: grand,
+    });
   }
 
   const settlementsByGroup = new Map<string, WatermarkSettlementInput[]>();
@@ -611,9 +658,10 @@ function buildBalanceSummaries(
   }
 
   const splitsByGroup = new Map<string, SettlementSplitInput[]>();
+  const claimsByReceipt = new Map<string, { userId: string; itemIds: string[] }[]>();
   for (const raw of splitRows) {
     if (!raw || typeof raw !== 'object') continue;
-    const row = raw as { receipt_id?: unknown; user_id?: unknown; amount_minor?: unknown };
+    const row = raw as { receipt_id?: unknown; user_id?: unknown; amount_minor?: unknown; item_ids?: unknown };
     const receiptId = text(row.receipt_id);
     const splitUserId = text(row.user_id);
     const amountMinor = integerMinor(row.amount_minor);
@@ -622,6 +670,12 @@ function buildBalanceSummaries(
     const bucket = splitsByGroup.get(groupId) ?? [];
     bucket.push({ receipt_id: receiptId, user_id: splitUserId, amount_minor: amountMinor });
     splitsByGroup.set(groupId, bucket);
+    const itemIds = Array.isArray(row.item_ids)
+      ? row.item_ids.filter((itemId): itemId is string => typeof itemId === 'string' && itemId.length > 0)
+      : [];
+    const claims = claimsByReceipt.get(receiptId) ?? [];
+    claims.push({ userId: splitUserId, itemIds });
+    claimsByReceipt.set(receiptId, claims);
   }
 
   return groupIds.map((groupId) => {
@@ -636,6 +690,18 @@ function buildBalanceSummaries(
       viewerId,
     );
 
+    const settlement = deriveGroupSettlementState((receiptsByGroup.get(groupId) ?? []).map((receipt) => {
+      const facts = receiptFacts.get(receipt.id);
+      return settlementFromStoredReceipt({
+        totalAmount: facts?.totalAmount ?? 0,
+        grandTotalPence: facts?.grandTotalPence,
+        hostId: facts?.hostId ?? null,
+        payerId: facts?.payerId,
+        items: lineItems.filter((line) => line.receiptId === receipt.id),
+        claims: claimsByReceipt.get(receipt.id) ?? [],
+      });
+    }));
+
     return {
       id: groupId,
       memberPreviews: members.slice(0, 3).map((member) => ({ id: member.userId, display_name: member.displayName })),
@@ -643,8 +709,31 @@ function buildBalanceSummaries(
       receiptCount: status.receiptCount,
       userNetBalanceMinor: status.userNetBalanceMinor,
       status,
+      settlement,
     };
   });
+}
+
+async function loadGroupLines(client: NonNullable<typeof supabase>, receiptIds: readonly string[]): Promise<StoredSettlementLine[]> {
+  if (receiptIds.length === 0 || !supabase) return [];
+  const lines: StoredSettlementLine[] = [];
+  try {
+    for (let index = 0; index < receiptIds.length; index += 80) {
+      const chunk = receiptIds.slice(index, index + 80);
+      const { data, error } = await client
+        .from('items')
+        .select('id, receipt_id, price, quantity, line_total_pence, total_ticks, claimed_ticks, split_mode')
+        .in('receipt_id', chunk);
+      if (error) throw error;
+      for (const row of data ?? []) {
+        const line = parseStoredLine(row);
+        if (line) lines.push(line);
+      }
+    }
+  } catch {
+    logger.error('GroupService balance', { code: 'ITEMS_FAILED' });
+  }
+  return lines;
 }
 
 function ledgerStatusForGroup(

@@ -51,6 +51,12 @@ export type ReceiptSettlementState = {
   claimedItemsCount: number;
   unclaimedItemsCount: number;
   status: ReceiptSettlementStatus;
+  /** True only when every item is claimed and nothing is left unpaid or unclaimed. */
+  isSettled: boolean;
+  totalPence: number;
+  unclaimedPence: number;
+  unpaidGuestPence: number;
+  amountLeftPence: number;
   pillLabel: string;
   pillTone: SettlementPillTone;
   subLabel: string;
@@ -198,10 +204,279 @@ export function deriveReceiptSettlementState(input: DeriveReceiptSettlementInput
     claimedItemsCount,
     unclaimedItemsCount,
     status,
+    isSettled: status === 'all_settled',
+    totalPence: totalCents,
+    unclaimedPence: unclaimedCents,
+    unpaidGuestPence: unpaidGuestCents,
+    amountLeftPence: amountLeftCents,
     pillLabel: pillLabel(status, unclaimedItemsCount),
     pillTone: pillTone(status),
     subLabel: settlementSubLabel({ status, unclaimedCents, unpaidGuestCents, payerName }),
     heroLabel: `${formatPence(amountLeftCents)} left`,
+  };
+}
+
+export type GroupSettlementStatus = 'empty' | 'all_settled' | 'unclaimed' | 'awaiting_payment' | 'in_progress';
+
+export type GroupSettlementState = {
+  totalSpendPence: number;
+  totalUnclaimedPence: number;
+  totalUnpaidGuestPence: number;
+  totalAmountLeftPence: number;
+  settledReceiptCount: number;
+  unsettledReceiptCount: number;
+  groupStatus: GroupSettlementStatus;
+};
+
+export type HistorySettlementSummary = {
+  totalSplitPence: number;
+  totalBillsCount: number;
+  settledCount: number;
+  unsettledCount: number;
+};
+
+export type HistoryBadge = {
+  label: string;
+  tone: SettlementPillTone;
+};
+
+export type HostSelectionSlice = {
+  itemId: string;
+  ticks: number;
+  pence: number;
+};
+
+export type StoredSettlementLine = {
+  id: string;
+  receiptId: string;
+  price: number;
+  quantity: number;
+  lineTotalPence: number | null;
+  totalTicks: number | null;
+  claimedTicks: number | null;
+  splitMode: string | null;
+};
+
+export type StoredSettlementClaim = {
+  userId: string;
+  itemIds?: readonly string[];
+  paid?: boolean;
+};
+
+export function deriveGroupSettlementState(receiptStates: readonly ReceiptSettlementState[] | null | undefined): GroupSettlementState {
+  const rows = Array.isArray(receiptStates) ? receiptStates : [];
+  let totalSpendPence = 0;
+  let totalUnclaimedPence = 0;
+  let totalUnpaidGuestPence = 0;
+  let settledReceiptCount = 0;
+  for (const row of rows) {
+    totalSpendPence += nonNegative(row.totalPence ?? row.totalCents);
+    totalUnclaimedPence += nonNegative(row.unclaimedPence ?? row.unclaimedCents);
+    totalUnpaidGuestPence += nonNegative(row.unpaidGuestPence ?? row.unpaidGuestCents);
+    if (row.isSettled === true) settledReceiptCount += 1;
+  }
+  const unsettledReceiptCount = rows.length - settledReceiptCount;
+  const totalAmountLeftPence = totalUnclaimedPence + totalUnpaidGuestPence;
+  return {
+    totalSpendPence,
+    totalUnclaimedPence,
+    totalUnpaidGuestPence,
+    totalAmountLeftPence,
+    settledReceiptCount,
+    unsettledReceiptCount,
+    groupStatus: groupStatusOf({
+      count: rows.length,
+      unsettledReceiptCount,
+      totalAmountLeftPence,
+      totalUnclaimedPence,
+      totalUnpaidGuestPence,
+    }),
+  };
+}
+
+export function deriveHistorySettlementSummary(receiptStates: readonly ReceiptSettlementState[] | null | undefined): HistorySettlementSummary {
+  const rows = Array.isArray(receiptStates) ? receiptStates : [];
+  let totalSplitPence = 0;
+  let settledCount = 0;
+  for (const row of rows) {
+    totalSplitPence += nonNegative(row.totalPence ?? row.totalCents);
+    if (row.isSettled === true) settledCount += 1;
+  }
+  const unsettledCount = rows.length - settledCount;
+  return {
+    totalSplitPence,
+    totalBillsCount: rows.length,
+    settledCount,
+    unsettledCount,
+  };
+}
+
+export function groupListStatusLabel(summary: { allSettled: boolean; totalAmountLeftPence: number; openGroupCount: number }, activeCount: number): string {
+  if (summary.allSettled) {
+    return `All settled across ${activeCount} active ${activeCount === 1 ? 'group' : 'groups'}`;
+  }
+  if (summary.totalAmountLeftPence > 0) return `${formatPence(summary.totalAmountLeftPence)} left to settle`;
+  const open = Math.max(summary.openGroupCount, 1);
+  return `${open} ${open === 1 ? 'group' : 'groups'} still open`;
+}
+
+export function summarizeGroupList(groups: readonly GroupSettlementState[] | null | undefined): {
+  openGroupCount: number;
+  totalAmountLeftPence: number;
+  allSettled: boolean;
+} {
+  const rows = Array.isArray(groups) ? groups : [];
+  const active = rows.filter((group) => group.groupStatus !== 'empty');
+  const open = active.filter((group) => group.groupStatus !== 'all_settled');
+  return {
+    openGroupCount: open.length,
+    totalAmountLeftPence: rows.reduce((sum, group) => sum + nonNegative(group.totalAmountLeftPence), 0),
+    allSettled: active.length > 0 && open.length === 0,
+  };
+}
+
+/** Badge copy for a history or home row. The screen does not decide settled itself. */
+export function historyReceiptBadge(state: ReceiptSettlementState): HistoryBadge {
+  if (state.isSettled) return { label: 'Settled', tone: 'settled' };
+  if (state.status === 'awaiting_payment') return { label: `${formatPence(state.unpaidGuestPence)} owed`, tone: 'awaiting' };
+  if (state.status === 'in_progress') return { label: `${formatPence(state.amountLeftPence)} left`, tone: 'progress' };
+  if (state.unclaimedPence > 0) return { label: `${formatPence(state.unclaimedPence)} unclaimed`, tone: 'unclaimed' };
+  return { label: 'Unclaimed', tone: 'unclaimed' };
+}
+
+/** Single hero label. `All settled up` is reserved for a group with nothing left. */
+export function groupSettlementLabel(group: GroupSettlementState): string {
+  if (group.groupStatus === 'empty') return 'No bills yet';
+  if (group.groupStatus === 'all_settled') return 'All settled up';
+  if (group.groupStatus === 'unclaimed') return `${formatPence(group.totalUnclaimedPence)} unclaimed`;
+  if (group.groupStatus === 'awaiting_payment') return `${formatPence(group.totalUnpaidGuestPence)} owed`;
+  return `${formatPence(group.totalAmountLeftPence)} left to settle`;
+}
+
+/**
+ * Sorted `itemId:ticks` plus the host's selected pence.
+ * Adding or removing an item changes the string even when a previous confirm is stored.
+ */
+export function buildHostSelectionFingerprint(selectedItems: readonly HostSelectionSlice[] | null | undefined): string {
+  const rows = (Array.isArray(selectedItems) ? selectedItems : [])
+    .map((item) => ({
+      itemId: typeof item?.itemId === 'string' ? item.itemId.trim() : '',
+      ticks: nonNegative(item?.ticks ?? 0),
+      pence: nonNegative(item?.pence ?? 0),
+    }))
+    .filter((item) => item.itemId.length > 0 && (item.ticks > 0 || item.pence > 0))
+    .sort((left, right) => (left.itemId < right.itemId ? -1 : left.itemId > right.itemId ? 1 : left.ticks - right.ticks));
+  const hostSelectedPence = rows.reduce((sum, row) => sum + row.pence, 0);
+  return `${rows.map((row) => `${row.itemId}:${row.ticks}`).join(',')}#${hostSelectedPence}`;
+}
+
+export function hostSelectedPenceFromFingerprint(fingerprint: string | null | undefined): number {
+  if (typeof fingerprint !== 'string') return 0;
+  const marker = fingerprint.lastIndexOf('#');
+  if (marker < 0) return 0;
+  const parsed = Number(fingerprint.slice(marker + 1));
+  return Number.isFinite(parsed) ? nonNegative(parsed) : 0;
+}
+
+export function selectionMatchesFingerprint(currentFingerprint: string, confirmedFingerprint: string | null): {
+  isConfirmed: boolean;
+  isDirty: boolean;
+} {
+  const confirmed = confirmedFingerprint !== null && currentFingerprint === confirmedFingerprint;
+  return {
+    isConfirmed: confirmed,
+    isDirty: confirmedFingerprint !== null && !confirmed,
+  };
+}
+
+export function confirmPhaseFromFingerprint(input: {
+  saving: boolean;
+  failed: boolean;
+  confirmedFingerprint: string | null;
+  currentFingerprint: string;
+}): ConfirmItemsPhase {
+  if (input.saving) return 'saving';
+  const match = selectionMatchesFingerprint(input.currentFingerprint, input.confirmedFingerprint);
+  if (match.isDirty) return 'dirty';
+  if (match.isConfirmed) return 'confirmed';
+  if (input.failed) return 'error';
+  return 'unconfirmed';
+}
+
+/**
+ * Receipts outside the detail screen: line items plus split item ids.
+ * Empty splits do not settle a bill that still has unclaimed lines.
+ */
+export function settlementFromStoredReceipt(input: {
+  totalAmount: number;
+  grandTotalPence?: number | null;
+  hostId: string | null;
+  payerId?: string | null;
+  payerName?: string;
+  items: readonly StoredSettlementLine[];
+  claims?: readonly StoredSettlementClaim[];
+}): ReceiptSettlementState {
+  const payerId = input.payerId || input.hostId;
+  const assignees: Record<string, string[]> = {};
+  const paidGuests: DetailParticipant[] = [];
+  for (const claim of input.claims ?? []) {
+    const userId = claim.userId.trim();
+    if (!userId) continue;
+    if (claim.paid === true && userId !== payerId && userId !== input.hostId) {
+      paidGuests.push({ id: userId, userId, isHost: false, isPaid: true });
+    }
+    for (const itemId of claim.itemIds ?? []) {
+      if (!itemId) continue;
+      const list = assignees[itemId] ?? [];
+      if (!list.includes(userId)) list.push(userId);
+      assignees[itemId] = list;
+    }
+  }
+  const hostSelected = new Set<string>();
+  for (const [itemId, users] of Object.entries(assignees)) {
+    if (users.some((userId) => userId === payerId || userId === input.hostId)) hostSelected.add(itemId);
+  }
+  for (const item of input.items) {
+    const claimed = nonNegative(item.claimedTicks ?? 0);
+    if (claimed > 0 && (assignees[item.id] ?? []).length === 0) hostSelected.add(item.id);
+  }
+  return deriveReceiptSettlementState(receiptDetailSettlementInput({
+    totalAmount: input.totalAmount,
+    grandTotalPence: input.grandTotalPence,
+    payerName: input.payerName ?? 'Host',
+    hostId: input.hostId,
+    payerId,
+    viewerIsHost: true,
+    hostSelectedIds: [...hostSelected],
+    assigneesByItemId: assignees,
+    sharedItems: [],
+    participants: paidGuests,
+    items: input.items.map((item) => ({
+      id: item.id,
+      lineTotalCents: resolvedLineTotalCents(item.lineTotalPence, item.price, item.quantity),
+      quantity: item.quantity,
+      totalTicks: item.totalTicks,
+      claimedTicks: item.claimedTicks,
+      splitMode: item.splitMode,
+    })),
+  }));
+}
+
+export function parseStoredLine(value: unknown): StoredSettlementLine | null {
+  if (!value || typeof value !== 'object') return null;
+  const row = value as Record<string, unknown>;
+  const id = typeof row.id === 'string' ? row.id.trim() : '';
+  const receiptId = typeof row.receipt_id === 'string' ? row.receipt_id.trim() : '';
+  if (!id || !receiptId) return null;
+  return {
+    id,
+    receiptId,
+    price: finiteNumber(row.price),
+    quantity: Math.max(1, Math.trunc(finiteNumber(row.quantity)) || 1),
+    lineTotalPence: optionalInt(row.line_total_pence),
+    totalTicks: optionalInt(row.total_ticks),
+    claimedTicks: optionalInt(row.claimed_ticks),
+    splitMode: typeof row.split_mode === 'string' ? row.split_mode : null,
   };
 }
 
@@ -682,6 +957,36 @@ function uniqueIds(ids: readonly string[]): string[] {
     result.push(id);
   }
   return result;
+}
+
+function groupStatusOf(input: {
+  count: number;
+  unsettledReceiptCount: number;
+  totalAmountLeftPence: number;
+  totalUnclaimedPence: number;
+  totalUnpaidGuestPence: number;
+}): GroupSettlementStatus {
+  if (input.count === 0) return 'empty';
+  if (input.unsettledReceiptCount === 0 && input.totalAmountLeftPence === 0) return 'all_settled';
+  if (input.totalUnclaimedPence > 0 && input.totalUnpaidGuestPence === 0) return 'unclaimed';
+  if (input.totalUnclaimedPence === 0 && input.totalUnpaidGuestPence > 0) return 'awaiting_payment';
+  if (input.totalUnclaimedPence > 0 && input.totalUnpaidGuestPence > 0) return 'in_progress';
+  return 'unclaimed';
+}
+
+function finiteNumber(value: unknown): number {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return 0;
+}
+
+function optionalInt(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return Math.trunc(value);
+  if (typeof value === 'string' && /^-?\d+$/.test(value.trim())) return Number(value.trim());
+  return null;
 }
 
 function nonNegative(value: number): number {

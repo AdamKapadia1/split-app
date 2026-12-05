@@ -33,11 +33,11 @@ import { hapticImpactLight, hapticSelection, hapticSuccess, hapticWarning } from
 import {
   computeHomeBalances,
   formatPenceParts,
-  isReceiptBalanceSettled,
   type AttentionItem,
   type HomeBalanceReceipt,
   type HomeBalances,
 } from '@/utils/homeBalances';
+import { historyReceiptBadge } from '@/utils/receiptSettlementState';
 import { createTapId } from '@/utils/notifications';
 
 const CARD = luxury.bgElevated;
@@ -196,7 +196,7 @@ export default function HomeScreen() {
   const balances = feed
     ? computeHomeBalances(feed.map(toBalanceReceipt), userId)
     : EMPTY_BALANCES;
-  const recent = (feed ?? []).filter((receipt) => !isReceiptBalanceSettled(toBalanceReceipt(receipt))).slice(0, 3);
+  const recent = (feed ?? []).filter((receipt) => !receipt.settlement.isSettled).slice(0, 3);
   const identity = resolveMemberIdentity({
     metadata: session?.user.user_metadata,
     profileFullName,
@@ -354,7 +354,7 @@ export default function HomeScreen() {
                   </View>
                 ) : (
                   recent.map((receipt) => {
-                    const settled = isReceiptBalanceSettled(toBalanceReceipt(receipt));
+                    const badge = historyReceiptBadge(receipt.settlement);
                     return (
                       <SmokedGlassCard
                         key={receipt.id}
@@ -374,7 +374,7 @@ export default function HomeScreen() {
                               {' · '}
                               {receipt.groupName?.trim() || 'Shared split'}
                             </Text>
-                            <BalanceStatusPill settled={settled} />
+                            <BalanceStatusPill label={badge.label} settled={badge.tone === 'settled'} />
                           </View>
                         </View>
                         <MoneyText amountMinor={receipt.totalMinor} size="lg" color={velor.ink} />
@@ -553,12 +553,12 @@ function AttentionRow({
   );
 }
 
-function BalanceStatusPill({ settled }: { settled: boolean }) {
+function BalanceStatusPill({ label, settled }: { label: string; settled: boolean }) {
   return (
     <View style={[styles.statusPill, settled ? styles.statusSettled : styles.statusOpen]}>
       <View style={[styles.statusDot, { backgroundColor: settled ? luxury.positive : luxury.warning }]} />
       <Text style={[styles.statusText, settled ? styles.statusSettledText : styles.statusOpenText]}>
-        {settled ? 'Settled' : 'Unsettled'}
+        {label}
       </Text>
     </View>
   );

@@ -26,6 +26,7 @@ import { velor } from '@/theme/velorVisuals';
 import { hapticImpactLight, hapticSelection } from '@/utils/haptics';
 import { logger } from '@/utils/logger';
 import { formatSmartDate } from '@/utils/formatSmartDate';
+import { deriveHistorySettlementSummary, historyReceiptBadge } from '@/utils/receiptSettlementState';
 import {
   collapseHistoryToPreview,
   filterAndGroupReceipts,
@@ -469,8 +470,7 @@ export default function HistoryScreen() {
       : `${selectedGroupTitle ?? 'Group'} splits`;
   const visibleCount = ledger.filteredCount;
   const countLabel = `${visibleCount}${hasMore ? '+' : ''} ${visibleCount === 1 && !hasMore ? 'bill split' : 'bills split'}`;
-  const settledVisible = items.reduce((count, item) => count + (item.balance_settled ? 1 : 0), 0);
-  const unsettledVisible = items.length - settledVisible;
+  const historySummary = deriveHistorySettlementSummary(items.map((item) => item.settlement));
 
   function commitSearch(value: string) {
     if (searchTimerRef.current) {
@@ -543,11 +543,11 @@ export default function HistoryScreen() {
           </View>
           <View style={styles.metricItem}>
             <View style={[styles.metricDot, styles.metricSettled]} />
-            <Text style={styles.metricText}>{`${settledVisible} settled`}</Text>
+            <Text style={styles.metricText}>{`${historySummary.settledCount} settled`}</Text>
           </View>
           <View style={styles.metricItem}>
             <View style={[styles.metricDot, styles.metricOpen]} />
-            <Text style={styles.metricText}>{`${unsettledVisible} unsettled`}</Text>
+            <Text style={styles.metricText}>{`${historySummary.unsettledCount} unsettled`}</Text>
           </View>
         </View>
       </BrushedHeroCard>
@@ -921,6 +921,22 @@ const HistoryRow = memo(function HistoryRow({
   onDelete: (id: string, name: string) => void;
 }) {
   const title = receiptTitle(item);
+  const badge = historyReceiptBadge(item.settlement);
+  const badgeStyle = badge.tone === 'settled'
+    ? styles.statusSettled
+    : badge.tone === 'awaiting'
+      ? styles.statusAwaiting
+      : badge.tone === 'progress'
+        ? styles.statusProgress
+        : styles.statusUnclaimed;
+  const badgeText = badge.tone === 'settled'
+    ? styles.statusSettledText
+    : badge.tone === 'awaiting'
+      ? styles.statusAwaitingText
+      : badge.tone === 'progress'
+        ? styles.statusProgressText
+        : styles.statusUnclaimedText;
+  const dotStyle = badge.tone === 'settled' ? styles.metricSettled : styles.metricOpen;
 
   return (
     <View>
@@ -953,10 +969,10 @@ const HistoryRow = memo(function HistoryRow({
             </View>
             <View style={styles.metaRow}>
               <Text style={styles.date} numberOfLines={1}>{formatSmartDate(item.created_at)}</Text>
-              <View style={[styles.statusPill, item.balance_settled ? styles.statusSettled : styles.statusOpen]}>
-                <View style={[styles.statusDot, item.balance_settled ? styles.metricSettled : styles.metricOpen]} />
-                <Text style={[styles.statusText, item.balance_settled ? styles.statusSettledText : styles.statusOpenText]}>
-                  {item.balance_settled ? 'Settled' : 'Unsettled'}
+              <View style={[styles.statusPill, badgeStyle]}>
+                <View style={[styles.statusDot, dotStyle]} />
+                <Text style={[styles.statusText, badgeText]}>
+                  {badge.label}
                 </Text>
               </View>
             </View>
@@ -1155,9 +1171,15 @@ const styles = StyleSheet.create({
   statusDot: { width: 6, height: 6, borderRadius: 3 },
   statusSettled: { backgroundColor: luxury.positiveSoft },
   statusOpen: { backgroundColor: luxury.warningSoft },
+  statusUnclaimed: { backgroundColor: luxury.warningSoft },
+  statusAwaiting: { backgroundColor: theme.colors.accentSubtle },
+  statusProgress: { backgroundColor: luxury.warningSoft },
   statusText: { fontSize: 10, lineHeight: 14, fontWeight: '700', letterSpacing: 0.2 },
   statusSettledText: { color: velor.mintText },
   statusOpenText: { color: velor.amber },
+  statusUnclaimedText: { color: velor.amber },
+  statusAwaitingText: { color: theme.colors.warning },
+  statusProgressText: { color: velor.amber },
   trail: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   deleteAction: {
     width: 76,

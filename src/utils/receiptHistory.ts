@@ -1,5 +1,6 @@
 import { formatSmartDate } from '@/utils/formatSmartDate';
 import { formatPence } from '@/utils/money';
+import type { ReceiptSettlementState } from '@/utils/receiptSettlementState';
 
 /** First paint of History. Keeps the ledger uncluttered before the member asks for more. */
 export const HISTORY_PREVIEW_LIMIT = 5;
@@ -104,8 +105,9 @@ export type HistoryReceiptInput = {
 /** Ledger row rendered by History. `total_minor` is integer pence. */
 export type ReceiptHistoryItem = HistoryReceiptInput & {
   restaurant_name: string | null;
-  /** Archived, or no participant still owes pence on this receipt. */
+  /** Mirrors `settlement.isSettled`. Screens should read `settlement`, not this flag. */
   balance_settled: boolean;
+  settlement: ReceiptSettlementState;
 };
 
 const CURSOR_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})?$/;

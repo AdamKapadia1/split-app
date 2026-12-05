@@ -2,6 +2,7 @@ import { mapErrorToUserMessage } from '@/utils/errorMapper';
 import { classifyTelemetry } from '@/utils/errorClassification';
 import { logger } from '@/utils/logger';
 import { toMinorUnits } from '@/utils/money';
+import { parseStoredLine, settlementFromStoredReceipt, type ReceiptSettlementState, type StoredSettlementLine } from '@/utils/receiptSettlementState';
 import { NUDGE_COOLDOWN_MS } from '@/utils/notifications';
 
 const HOME_RECEIPT_LIMIT = 1000;
@@ -37,6 +38,7 @@ export type HomeFeedReceipt = {
   settled: boolean;
   createdAt: string;
   shares: HomeFeedShare[];
+  settlement: ReceiptSettlementState;
 };
 
 type ReceiptRow = {
@@ -55,6 +57,7 @@ type SplitRow = {
   receiptId: string;
   userId: string;
   amountPence: number;
+  itemIds: string[];
 };
 
 type QueryResult = { data: unknown; error: unknown };
@@ -156,7 +159,10 @@ export async function fetchHomeFeed(options?: HomeFeedRequestOptions): Promise<H
 
     operation = OP.splits;
     const receiptIds = receipts.flatMap((receipt) => (typeof receipt?.id === 'string' && receipt.id ? [receipt.id] : []));
-    const splits = await loadSplits(client, receiptIds, options);
+    const [splits, linesByReceipt] = await Promise.all([
+      loadSplits(client, receiptIds, options),
+      loadLines(client, receiptIds, options),
+    ]);
     if (isAbandoned(options)) return [];
 
     const profileIds = new Set<string>();
@@ -205,6 +211,17 @@ export async function fetchHomeFeed(options?: HomeFeedRequestOptions): Promise<H
         settled: receipt.settled,
         createdAt: receipt.createdAt,
         shares: sharesByReceipt.get(receipt.id) ?? [],
+        settlement: settlementFromStoredReceipt({
+          totalAmount: 0,
+          grandTotalPence: receipt.totalMinor,
+          hostId: receipt.hostId,
+          payerId: receipt.paidBy || receipt.hostId,
+          payerName: names.get(receipt.paidBy || receipt.hostId) || 'Host',
+          items: linesByReceipt.get(receipt.id) ?? [],
+          claims: splits
+            .filter((split) => split?.receiptId === receipt.id)
+            .map((split) => ({ userId: split.userId, itemIds: split.itemIds })),
+        }),
       }];
     });
   } catch (error) {
@@ -249,7 +266,7 @@ async function loadSplits(
   for (let index = 0; index < ids.length; index += CHUNK) {
     if (isAbandoned(options)) return rows;
     const chunk = ids.slice(index, index + CHUNK);
-    const { data, error } = readResult(await client.from('receipt_splits').select('receipt_id, user_id, amount_minor').in('receipt_id', chunk));
+    const { data, error } = readResult(await client.from('receipt_splits').select('receipt_id, user_id, amount_minor, item_ids').in('receipt_id', chunk));
     if (error) throw error;
     rows.push(...parseSplits(data));
   }
@@ -353,9 +370,43 @@ function parseSplits(value: unknown): SplitRow[] {
     const userId = text(row.user_id);
     const amountPence = readPence(row.amount_minor);
     if (!receiptId || !userId || amountPence === null) continue;
-    rows.push({ receiptId, userId, amountPence });
+    const itemIds = Array.isArray(row.item_ids)
+      ? row.item_ids.filter((itemId): itemId is string => typeof itemId === 'string' && itemId.length > 0)
+      : [];
+    rows.push({ receiptId, userId, amountPence, itemIds });
   }
   return rows;
+}
+
+async function loadLines(
+  client: HomeFeedClient,
+  receiptIds: readonly string[],
+  options: HomeFeedRequestOptions | undefined,
+): Promise<Map<string, StoredSettlementLine[]>> {
+  const lines = new Map<string, StoredSettlementLine[]>();
+  const ids = receiptIds.filter((id) => typeof id === 'string' && id.trim());
+  try {
+    for (let index = 0; index < ids.length; index += CHUNK) {
+      if (isAbandoned(options)) return lines;
+      const chunk = ids.slice(index, index + CHUNK);
+      const { data, error } = readResult(await client
+        .from('items')
+        .select('id, receipt_id, price, quantity, line_total_pence, total_ticks, claimed_ticks, split_mode')
+        .in('receipt_id', chunk));
+      if (error) throw error;
+      if (!Array.isArray(data)) continue;
+      for (const entry of data) {
+        const line = parseStoredLine(entry);
+        if (!line) continue;
+        const list = lines.get(line.receiptId) ?? [];
+        list.push(line);
+        lines.set(line.receiptId, list);
+      }
+    }
+  } catch (error) {
+    if (!isAbandoned(options)) reportFailure(OP.receipts, error, false);
+  }
+  return lines;
 }
 
 function parseNames(value: unknown, idKey: string, nameKey: string): Map<string, string> {

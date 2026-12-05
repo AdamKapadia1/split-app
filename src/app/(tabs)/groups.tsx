@@ -26,6 +26,7 @@ import { theme } from '@/theme/theme';
 import { velor } from '@/theme/velorVisuals';
 import { logger } from '@/utils/logger';
 import { formatPence } from '@/utils/money';
+import { deriveGroupSettlementState, groupListStatusLabel, groupSettlementLabel, summarizeGroupList } from '@/utils/receiptSettlementState';
 import type { GroupLedgerStatus } from '@/utils/settlements';
 
 type Group = {
@@ -76,7 +77,15 @@ export default function GroupsScreen() {
         const next = { ...current };
         for (const id of ids) {
           if (!next[id]) {
-            next[id] = { id, memberPreviews: [], memberCount: 0, receiptCount: 0, userNetBalanceMinor: 0, status: EMPTY_GROUP_STATUS };
+            next[id] = {
+              id,
+              memberPreviews: [],
+              memberCount: 0,
+              receiptCount: 0,
+              userNetBalanceMinor: 0,
+              status: EMPTY_GROUP_STATUS,
+              settlement: EMPTY_GROUP_SETTLEMENT,
+            };
           }
         }
         return next;
@@ -228,6 +237,7 @@ export default function GroupsScreen() {
   const overallNetMinor = loadedSummaries.reduce((sum, summary) => sum + summary.status.userNetBalanceMinor, 0);
   const totalUnsplit = loadedSummaries.reduce((sum, summary) => sum + summary.status.unsplitActiveCount, 0);
   const hasAnyOpenBalances = loadedSummaries.some((summary) => summary.status.kind === 'balances_owed');
+  const listSettlement = summarizeGroupList(loadedSummaries.map((summary) => summary.settlement));
   const identity = resolveMemberIdentity({
     metadata: session?.user.user_metadata,
     email: session?.user.email,
@@ -273,6 +283,8 @@ export default function GroupsScreen() {
                 overallNetMinor={overallNetMinor}
                 totalUnsplit={totalUnsplit}
                 hasAnyOpenBalances={hasAnyOpenBalances}
+                canonicalSettled={listSettlement.allSettled}
+                openLabel={groupListStatusLabel(listSettlement, activeGroups.length)}
               />
             )
           ) : null}
@@ -333,7 +345,7 @@ export default function GroupsScreen() {
                       {isSyncing || loadingBalances || !summary ? (
                         <Skeleton style={styles.balanceSkeleton} />
                       ) : (
-                        <BalancePill status={summary.status} />
+                        <BalancePill summary={summary} />
                       )}
                       <Ionicons name="chevron-forward" size={16} color="rgba(255,255,255,0.28)" />
                     </View>
@@ -415,6 +427,7 @@ const EMPTY_GROUP_STATUS: GroupLedgerStatus = {
   transferCount: 0,
   userNetBalanceMinor: 0,
 };
+const EMPTY_GROUP_SETTLEMENT = deriveGroupSettlementState([]);
 
 function BannerShell({ children, waiting = false }: { children: ReactNode; waiting?: boolean }) {
   return (
@@ -429,11 +442,15 @@ function NetBanner({
   overallNetMinor,
   totalUnsplit,
   hasAnyOpenBalances,
+  canonicalSettled,
+  openLabel,
 }: {
   activeCount: number;
   overallNetMinor: number;
   totalUnsplit: number;
   hasAnyOpenBalances: boolean;
+  canonicalSettled: boolean;
+  openLabel: string;
 }) {
   if (activeCount === 0) {
     return (
@@ -460,6 +477,19 @@ function NetBanner({
       <BannerShell>
         <Text style={styles.bannerCopy} numberOfLines={1}>Overall, you owe</Text>
         <MoneyText amountMinor={Math.abs(overallNetMinor)} size="md" color={velor.amber} />
+      </BannerShell>
+    );
+  }
+
+  if (!canonicalSettled) {
+    return (
+      <BannerShell waiting>
+        <View style={styles.bannerLeft}>
+          <View style={styles.warningHalo}>
+            <View style={styles.warningDot} />
+          </View>
+          <Text style={[styles.bannerCopy, styles.bannerWaitingText]} numberOfLines={1}>{openLabel}</Text>
+        </View>
       </BannerShell>
     );
   }
@@ -503,53 +533,37 @@ function NetBanner({
   );
 }
 
-function BalancePill({ status }: { status: GroupLedgerStatus }) {
-  switch (status.kind) {
-    case 'empty':
-      return (
-        <View style={[styles.pill, styles.pillNeutral]}>
-          <Text style={[styles.pillText, styles.pillTextNeutral]} numberOfLines={1}>No bills yet</Text>
-        </View>
-      );
-    case 'needs_split':
-      return (
-        <View style={[styles.pill, styles.pillWarning]}>
-          <Text style={[styles.pillText, styles.pillTextWarning]} numberOfLines={1}>
-            {`${status.unsplitActiveCount} to split`}
-          </Text>
-        </View>
-      );
-    case 'balances_owed':
-      if (status.userNetBalanceMinor > 0) {
-        return (
-          <View style={[styles.pill, styles.pillPositive]}>
-            <Text style={[styles.pillText, styles.pillTextPositive]} numberOfLines={1}>
-              {`Owed ${formatPence(status.userNetBalanceMinor)}`}
-            </Text>
-          </View>
-        );
-      }
-      if (status.userNetBalanceMinor < 0) {
-        return (
-          <View style={[styles.pill, styles.pillWarning]}>
-            <Text style={[styles.pillText, styles.pillTextWarning]} numberOfLines={1}>
-              {`Owe ${formatPence(Math.abs(status.userNetBalanceMinor))}`}
-            </Text>
-          </View>
-        );
-      }
-      return (
-        <View style={[styles.pill, styles.pillNeutral]}>
-          <Text style={[styles.pillText, styles.pillTextClear]} numberOfLines={1}>Balances open</Text>
-        </View>
-      );
-    case 'settled':
-      return (
-        <View style={[styles.pill, styles.pillPositive]}>
-          <Text style={[styles.pillText, styles.pillTextPositive]} numberOfLines={1}>Settled</Text>
-        </View>
-      );
+function BalancePill({ summary }: { summary: GroupBalanceSummary }) {
+  if (summary.status.userNetBalanceMinor > 0) {
+    return (
+      <View style={[styles.pill, styles.pillPositive]}>
+        <Text style={[styles.pillText, styles.pillTextPositive]} numberOfLines={1}>
+          {`Owed ${formatPence(summary.status.userNetBalanceMinor)}`}
+        </Text>
+      </View>
+    );
   }
+  if (summary.status.userNetBalanceMinor < 0) {
+    return (
+      <View style={[styles.pill, styles.pillWarning]}>
+        <Text style={[styles.pillText, styles.pillTextWarning]} numberOfLines={1}>
+          {`Owe ${formatPence(Math.abs(summary.status.userNetBalanceMinor))}`}
+        </Text>
+      </View>
+    );
+  }
+  const label = groupSettlementLabel(summary.settlement);
+  const settled = summary.settlement.groupStatus === 'all_settled';
+  const open = summary.settlement.groupStatus === 'unclaimed'
+    || summary.settlement.groupStatus === 'awaiting_payment'
+    || summary.settlement.groupStatus === 'in_progress';
+  return (
+    <View style={[styles.pill, settled ? styles.pillPositive : open ? styles.pillWarning : styles.pillNeutral]}>
+      <Text style={[styles.pillText, settled ? styles.pillTextPositive : open ? styles.pillTextWarning : styles.pillTextNeutral]} numberOfLines={1}>
+        {label}
+      </Text>
+    </View>
+  );
 }
 
 const styles = StyleSheet.create({

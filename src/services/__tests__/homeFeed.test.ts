@@ -5,6 +5,7 @@ import {
   type HomeFeedClient,
   type HomeFeedQuery,
 } from '../HomeFeedService';
+import { settlementFromStoredReceipt } from '../../utils/receiptSettlementState';
 
 const tests: { name: string; run: () => Promise<void> | void }[] = [];
 
@@ -124,6 +125,15 @@ it('returns a zeroed feed for a new user with empty relations and null fields', 
       settled: false,
       createdAt: '2026-01-02T00:00:00.000Z',
       shares: [],
+      settlement: settlementFromStoredReceipt({
+        totalAmount: 0,
+        grandTotalPence: 0,
+        hostId: 'user-1',
+        payerId: 'user-1',
+        payerName: 'Host',
+        items: [],
+        claims: [],
+      }),
     }]);
     assertEqual(log.calls, []);
   } finally {

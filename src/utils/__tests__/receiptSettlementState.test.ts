@@ -1,12 +1,21 @@
 import {
   applyConfirmFooter,
+  buildHostSelectionFingerprint,
   confirmItemsButtonLabel,
   confirmItemsSuccessMessage,
+  confirmPhaseFromFingerprint,
   deriveConfirmItemsPhase,
+  deriveGroupSettlementState,
+  deriveHistorySettlementSummary,
   deriveReceiptSettlementState,
+  historyReceiptBadge,
+  hostSelectedPenceFromFingerprint,
   receiptDetailSettlementInput,
+  selectionMatchesFingerprint,
+  settlementFromStoredReceipt,
   type SettlementClaimInput,
   type SettlementItemInput,
+  type StoredSettlementLine,
 } from '../receiptSettlementState';
 
 // The app tsconfig has no Node types; a typed require keeps tsc happy.
@@ -414,6 +423,141 @@ it('walks Confirm my items through saving, confirmed, dirty, and error', () => {
   assertTrue(!detail.includes('if (!state) return'), 'a null confirm response is not swallowed');
   assertTrue(detail.includes('confirmItemsSuccessMessage'), 'success copy comes from the state machine');
   assertTrue(detail.includes("setConfirmError(message)"), 'confirm failures stay visible');
+});
+
+function storedLine(id: string, pence: number, claimedTicks = 0): StoredSettlementLine {
+  return {
+    id,
+    receiptId: 'brother',
+    price: pence / 100,
+    quantity: 1,
+    lineTotalPence: pence,
+    totalTicks: 100,
+    claimedTicks,
+    splitMode: 'single',
+  };
+}
+
+it('keeps a partly claimed group bill out of history and group settled counts', () => {
+  const receipt = settlementFromStoredReceipt({
+    totalAmount: 49,
+    grandTotalPence: 0,
+    hostId: 'adam',
+    payerId: 'adam',
+    payerName: 'Adam',
+    items: [
+      storedLine('a', 1400, 100),
+      storedLine('b', 1250, 100),
+      storedLine('c', 1100, 0),
+      storedLine('d', 1150, 0),
+    ],
+    claims: [],
+  });
+  assertEqual(receipt.isSettled, false);
+  assertEqual(receipt.amountLeftPence, 2250);
+  assertEqual(receipt.unclaimedPence, 2250);
+  assertEqual(receipt.status, 'unclaimed');
+  assertEqual(historyReceiptBadge(receipt).label, '£22.50 unclaimed');
+
+  const history = deriveHistorySettlementSummary([receipt]);
+  assertEqual(history.settledCount, 0);
+  assertEqual(history.unsettledCount, 1);
+  assertEqual(history.settledCount + history.unsettledCount, history.totalBillsCount);
+
+  const group = deriveGroupSettlementState([receipt]);
+  assertEqual(group.groupStatus, 'unclaimed');
+  assertTrue(group.groupStatus !== 'all_settled', 'unclaimed money cannot settle the group');
+  assertEqual(group.totalAmountLeftPence, 2250);
+  assertEqual(group.settledReceiptCount, 0);
+  assertEqual(group.unsettledReceiptCount, 1);
+});
+
+it('mixes one settled bill with one unclaimed bill', () => {
+  const settled = deriveReceiptSettlementState({
+    totalCents: 3000,
+    payerName: 'Adam',
+    payerId: 'adam',
+    items: [line(3000, [adam()])],
+  });
+  const open = deriveReceiptSettlementState({
+    totalCents: 4900,
+    payerName: 'Adam',
+    payerId: 'adam',
+    items: [line(2650, [adam()]), line(2250)],
+  });
+  const group = deriveGroupSettlementState([settled, open]);
+  assertEqual(group.groupStatus, 'unclaimed');
+  assertEqual(group.settledReceiptCount, 1);
+  assertEqual(group.unsettledReceiptCount, 1);
+  assertEqual(group.totalAmountLeftPence, 2250);
+});
+
+it('settles a group only when every bill is fully claimed and paid', () => {
+  const first = deriveReceiptSettlementState({
+    totalCents: 3000,
+    payerName: 'Adam',
+    payerId: 'adam',
+    items: [line(3000, [adam()])],
+  });
+  const second = deriveReceiptSettlementState({
+    totalCents: 4900,
+    payerName: 'Adam',
+    payerId: 'adam',
+    items: [line(2650, [adam()]), line(2250, [adam()])],
+  });
+  const group = deriveGroupSettlementState([first, second]);
+  assertEqual(group.groupStatus, 'all_settled');
+  assertEqual(group.totalAmountLeftPence, 0);
+  assertEqual(group.unsettledReceiptCount, 0);
+  assertEqual(deriveGroupSettlementState([]).groupStatus, 'empty');
+});
+
+it('marks a confirmed selection dirty as soon as another item is added', () => {
+  const confirmed = buildHostSelectionFingerprint([{ itemId: 'itemA', ticks: 1, pence: 1400 }]);
+  const added = buildHostSelectionFingerprint([
+    { itemId: 'itemA', ticks: 1, pence: 1400 },
+    { itemId: 'itemB', ticks: 1, pence: 1250 },
+  ]);
+  const confirmedMatch = selectionMatchesFingerprint(confirmed, confirmed);
+  assertEqual(confirmedMatch.isConfirmed, true);
+  assertEqual(confirmedMatch.isDirty, false);
+  assertEqual(confirmPhaseFromFingerprint({
+    saving: false,
+    failed: false,
+    confirmedFingerprint: confirmed,
+    currentFingerprint: confirmed,
+  }), 'confirmed');
+
+  const dirty = selectionMatchesFingerprint(added, confirmed);
+  assertEqual(dirty.isConfirmed, false);
+  assertEqual(dirty.isDirty, true);
+  assertEqual(hostSelectedPenceFromFingerprint(added), 2650);
+  assertEqual(confirmPhaseFromFingerprint({
+    saving: false,
+    failed: false,
+    confirmedFingerprint: confirmed,
+    currentFingerprint: added,
+  }), 'dirty');
+
+  const restored = selectionMatchesFingerprint(confirmed, confirmed);
+  assertEqual(restored.isConfirmed, true);
+  assertEqual(restored.isDirty, false);
+
+  const detail = fs.readFileSync(`${process.cwd()}/src/app/receipt/[id].tsx`, 'utf8');
+  const history = fs.readFileSync(`${process.cwd()}/src/app/(tabs)/history.tsx`, 'utf8');
+  const groups = fs.readFileSync(`${process.cwd()}/src/app/(tabs)/groups.tsx`, 'utf8');
+  const groupDetail = fs.readFileSync(`${process.cwd()}/src/app/group/[id].tsx`, 'utf8');
+  const home = fs.readFileSync(`${process.cwd()}/src/app/(tabs)/index.tsx`, 'utf8');
+  assertTrue(detail.includes('buildHostSelectionFingerprint('), 'confirm compares a selection fingerprint');
+  assertTrue(detail.includes('confirmPhaseFromFingerprint('), 'the button phase comes from that fingerprint');
+  assertTrue(history.includes('deriveHistorySettlementSummary('), 'history counts come from the settlement engine');
+  assertTrue(!history.includes('balance_settled'), 'history rows do not use the legacy settled flag');
+  assertTrue(groups.includes('groupSettlementLabel('), 'group pills use the canonical label');
+  assertTrue(!groups.includes("status.kind === 'settled'"), 'groups list does not treat the cash ledger as settled');
+  assertTrue(groupDetail.includes('deriveGroupSettlementState('), 'group detail aggregates canonical receipts');
+  assertTrue(!groupDetail.includes('All settled up'), 'the duplicate settled hero copy is gone');
+  assertTrue(home.includes('historyReceiptBadge('), 'home badges use the same settlement badge');
+  assertTrue(!home.includes('isReceiptBalanceSettled'), 'home no longer settles a bill from empty shares');
 });
 
 let failed = 0;
