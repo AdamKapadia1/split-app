@@ -38,6 +38,11 @@ import {
   whoAreYouPrompt,
 } from '@/utils/hostAttribution';
 import { formatPence } from '@/utils/money';
+import {
+  deriveWebGuestSettlementState,
+  formatWebGuestProgressLabel,
+  type SettlementPillTone,
+} from '@/utils/receiptSettlementState';
 import { settlementDisplayPence, sharedConfirmClaimWrites, sharedHostConfirmShare } from '@/utils/receiptViewModel';
 import { beginLocalMutation, captureEpoch, createSyncGate, finishLocalMutation, mayApplyRemoteSnapshot } from '@/utils/splitSync';
 import { createClaimIdempotencyKey } from '@/utils/claimOutcome';
@@ -200,6 +205,11 @@ export default function SharedSplitScreen() {
 
   const person = bill?.participants.find((entry) => entry.id === participantId) ?? null;
   const hostName = publicHostLabel(bill?.owner.displayName);
+  const guestSettlement = webGuestSettlementFromBill(bill, participantId, hostName);
+  const myItems = guestSettlement.yourItemsPence;
+  const myService = guestSettlement.yourServicePence;
+  const myShare = guestSettlement.yourSharePence;
+  const showShareMath = myService !== 0;
 
   async function join() {
     const name = cleanGuestName(draftName);
@@ -622,22 +632,13 @@ export default function SharedSplitScreen() {
   }) : null;
   const stamp = bill ? claimStamp(bill) : '';
   const summary = settledSummary && settledSummary.stamp === stamp ? settledSummary.summary : localSummary;
-  const mine = participantId ? summary?.participants.find((entry) => (
-    entry.id === participantId
-    || (person?.guestSessionId != null && entry.guestSessionId === person.guestSessionId)
-  )) ?? null : null;
-  const myItems = mine?.itemsPence ?? 0;
-  const myService = (mine?.servicePence ?? 0) - (mine?.discountPence ?? 0);
-  const myShare = mine?.totalPence ?? 0;
-  const showShareMath = mine != null && (mine.servicePence !== 0 || mine.discountPence !== 0);
-  const vatLine = summary ? vatCaption(summary.vatPence, summary.grandTotalPence) : null;
-  const claimedCount = summary?.fullyClaimedItemsCount ?? 0;
-  const claimableCount = summary?.claimableItemsCount ?? bill?.items.length ?? 0;
-  const claimedPct = claimableCount === 0 ? 0 : Math.round((claimedCount / claimableCount) * 100);
+  const vatLine = bill
+    ? vatCaption(summary?.vatPence ?? bill.bill.informationalVatPence, guestSettlement.billTotalPence)
+    : null;
   useWebSplitRealtime({
     shareToken: usableToken ? token : null,
     receiptId: bill?.bill.id ?? null,
-    settled: summary?.isFullySettled ?? false,
+    settled: guestSettlement.isSettled,
     onRefresh: refreshFromSync,
   });
   function rememberLedger(nextBill: SharedBill) {
@@ -779,31 +780,38 @@ export default function SharedSplitScreen() {
         {phase === 'ready' && bill ? (
           <ScrollView contentContainerStyle={styles.scroll} showsVerticalScrollIndicator={false}>
             <View style={styles.hero}>
-              {summary?.isFullySettled ? <Text style={styles.allSettled}>All settled</Text> : null}
+              <Text style={[styles.statusBadge, statusToneStyle(guestSettlement.pillTone)]}>{guestSettlement.statusLabel}</Text>
               <Text style={styles.merchant}>{bill.bill.merchantName}</Text>
               <Text style={styles.date}>{formatUkDate(bill.bill.createdAt || bill.bill.billDate)}</Text>
               <Text style={styles.meta}>{vatLine ?? 'UK VAT-inclusive'}</Text>
               <View style={styles.balanceRow}>
                 <View style={styles.balanceCol}>
                   <Text style={styles.kicker}>Bill total</Text>
-                  <Text style={styles.figure}>{formatPence(summary?.grandTotalPence ?? bill.bill.totalPence)}</Text>
+                  <Text style={styles.figure}>{formatPence(guestSettlement.billTotalPence)}</Text>
                 </View>
                 <View style={styles.balanceCol}>
                   <Text style={styles.kicker}>Left to claim</Text>
-                  <Text style={[styles.figure, (summary?.unclaimedTotalPence ?? 0) === 0 && styles.figureClear]}>{formatPence(summary?.unclaimedTotalPence ?? 0)}</Text>
+                  <Text style={[styles.figure, guestSettlement.leftToClaimPence === 0 && styles.figureClear]}>{formatPence(guestSettlement.leftToClaimPence)}</Text>
                 </View>
                 <View style={styles.balanceCol}>
                   <Text style={styles.kicker}>Your share</Text>
-                  <Text style={styles.figure}>{formatPence(myShare)}</Text>
+                  <Text style={styles.figure}>{formatPence(guestSettlement.yourSharePence)}</Text>
                 </View>
               </View>
               {showShareMath ? (
-                <Text style={styles.meta}>{`Items ${formatPence(myItems)} + Service ${formatPence(myService)} = ${formatPence(myShare)}`}</Text>
+                <Text style={styles.meta}>{`Items ${formatPence(guestSettlement.yourItemsPence)} + Service ${formatPence(guestSettlement.yourServicePence)} = ${formatPence(guestSettlement.yourSharePence)}`}</Text>
               ) : null}
               <View style={styles.track}>
-                <View style={[styles.fill, { width: `${summary?.isFullySettled ? 100 : claimedPct}%` }]} />
+                <View style={[styles.fill, { width: guestSettlement.progressFill }]} />
               </View>
-              <Text style={styles.progressLabel}>{`${claimedCount} of ${claimableCount} items claimed · ${formatPence(summary?.owedToHostPence ?? 0)} left to pay ${hostName}`}</Text>
+              <Text style={styles.progressLabel}>{formatWebGuestProgressLabel({
+                claimedItemsCount: guestSettlement.claimedItemsCount,
+                totalItemsCount: guestSettlement.totalItemsCount,
+                unclaimedPence: guestSettlement.leftToClaimPence,
+                leftToPayHostPence: guestSettlement.leftToPayHostPence,
+                isSettled: guestSettlement.isSettled,
+                payerName: hostName,
+              })}</Text>
             </View>
 
             <Text style={styles.section}>Who are you?</Text>
@@ -1329,6 +1337,44 @@ function shareFailure(error: unknown, fallback: string): string {
   return formatShareError(null, '', fallback);
 }
 
+function webGuestSettlementFromBill(bill: SharedBill | null, participantId: string | null, payerName: string) {
+  const informationalVat = bill?.bill.informationalVatPence ?? 0;
+  return deriveWebGuestSettlementState({
+    totalPence: bill?.bill.totalPence ?? 0,
+    grandTotalPence: bill?.bill.totalPence ?? 0,
+    totalAmount: bill?.bill.totalAmount ?? 0,
+    serviceChargePence: bill?.bill.serviceChargePence ?? 0,
+    tipPence: bill?.bill.tipPence ?? 0,
+    taxPence: informationalVat > 0 ? 0 : (bill?.bill.vatPence ?? 0),
+    payerName,
+    payerId: bill?.participants.find((entry) => entry.isHost)?.id ?? null,
+    activeParticipantId: participantId,
+    participants: (bill?.participants ?? []).map((entry) => ({
+      id: entry.id,
+      isHost: entry.isHost,
+      isPaid: entry.isPaid,
+    })),
+    items: (bill?.items ?? []).map((item) => ({
+      id: item.id,
+      lineTotalPence: item.lineTotalPence,
+      unitPricePence: item.unitPricePence,
+      quantity: item.quantity,
+      claimedBy: item.claimedBy.map((entry) => ({
+        id: entry.id,
+        isHost: entry.isHost,
+        claimedTwelfths: entry.claimedTwelfths,
+      })),
+    })),
+  });
+}
+
+function statusToneStyle(tone: SettlementPillTone) {
+  if (tone === 'settled') return styles.statusSettled;
+  if (tone === 'awaiting') return styles.statusAwaiting;
+  if (tone === 'progress') return styles.statusProgress;
+  return styles.statusOpen;
+}
+
 const styles = StyleSheet.create({
   page: { flex: 1, backgroundColor: '#050609', alignItems: 'center' },
   column: { flex: 1, width: '100%', maxWidth: 480 },
@@ -1556,13 +1602,16 @@ const styles = StyleSheet.create({
     fontSize: 13,
     lineHeight: 18,
   },
-  allSettled: {
-    color: '#2EE59D',
+  statusBadge: {
     fontSize: 13,
     fontWeight: '700',
     letterSpacing: 0.8,
     textTransform: 'uppercase',
   },
+  statusSettled: { color: '#2EE59D' },
+  statusOpen: { color: '#FFB547' },
+  statusAwaiting: { color: '#818CF8' },
+  statusProgress: { color: '#FFB547' },
   returnBar: {
     marginHorizontal: 16,
     marginBottom: 12,

@@ -8,6 +8,7 @@ import {
   deriveGroupSettlementState,
   deriveHistorySettlementSummary,
   deriveReceiptSettlementState,
+  deriveWebGuestSettlementState,
   historyReceiptBadge,
   hostSelectedPenceFromFingerprint,
   receiptDetailSettlementInput,
@@ -16,6 +17,8 @@ import {
   type SettlementClaimInput,
   type SettlementItemInput,
   type StoredSettlementLine,
+  type WebGuestSettlementInput,
+  type WebGuestSettlementItem,
 } from '../receiptSettlementState';
 
 // The app tsconfig has no Node types; a typed require keeps tsc happy.
@@ -558,6 +561,269 @@ it('marks a confirmed selection dirty as soon as another item is added', () => {
   assertTrue(!groupDetail.includes('All settled up'), 'the duplicate settled hero copy is gone');
   assertTrue(home.includes('historyReceiptBadge('), 'home badges use the same settlement badge');
   assertTrue(!home.includes('isReceiptBalanceSettled'), 'home no longer settles a bill from empty shares');
+});
+
+const ADAM = 'adam';
+const JAY = 'jay';
+
+function brotherItem(
+  pence: number,
+  claimedBy: WebGuestSettlementItem['claimedBy'] = [],
+): WebGuestSettlementItem {
+  return { lineTotalPence: pence, quantity: 1, claimedBy };
+}
+
+function brotherBill(overrides: Partial<WebGuestSettlementInput> = {}): WebGuestSettlementInput {
+  return {
+    totalPence: 0,
+    grandTotalPence: 0,
+    claimableSubtotalPence: 0,
+    totalAmount: 0,
+    serviceChargePence: 0,
+    taxPence: 0,
+    tipPence: 0,
+    payerName: 'Adam',
+    payerId: ADAM,
+    participants: [{ id: ADAM, isHost: true, isPaid: true }],
+    items: [
+      brotherItem(1050),
+      brotherItem(1200),
+      brotherItem(1250),
+      brotherItem(1400, [{ id: ADAM, isHost: true, claimedTwelfths: null }]),
+    ],
+    ...overrides,
+  };
+}
+
+it('rebuilds the manual guest bill when claimable and total mirrors are zero', () => {
+  const state = deriveWebGuestSettlementState(brotherBill());
+  assertEqual(state.billTotalPence, 4900);
+  assertEqual(state.unclaimedPence, 3500);
+  assertEqual(state.leftToClaimPence, 3500);
+  assertEqual(state.leftToPayHostPence, 0);
+  assertEqual(state.isSettled, false);
+  assertEqual(state.status, 'unclaimed');
+  assertEqual(state.statusLabel, '3 items left');
+  assertEqual(state.claimedItemsCount, 1);
+  assertEqual(state.totalItemsCount, 4);
+  assertEqual(state.progressRatio, 0.25);
+  assertEqual(state.progressFill, '25%');
+  assertTrue(state.progressRatio !== 1, 'a zero header must not fill the progress bar');
+  assertTrue(state.status !== 'all_settled', 'one claimed item is not All settled');
+  assertEqual(state.subLabel, '£35.00 unclaimed');
+  assertTrue(!state.subLabel.includes('left to pay'), 'open items are not a £0 payment to the host');
+  assertTrue(!state.progressLabel.includes('£0.00'), 'the progress line does not show a zero balance');
+});
+
+it('drops left to claim and raises your share when a guest claims an open item', () => {
+  const open = deriveWebGuestSettlementState(brotherBill({ activeParticipantId: JAY }));
+  const claimed = deriveWebGuestSettlementState(brotherBill({
+    activeParticipantId: JAY,
+    participants: [
+      { id: ADAM, isHost: true, isPaid: true },
+      { id: JAY, isHost: false, isPaid: false },
+    ],
+    items: [
+      brotherItem(1050, [{ id: JAY, isHost: false, claimedTwelfths: null }]),
+      brotherItem(1200),
+      brotherItem(1250),
+      brotherItem(1400, [{ id: ADAM, isHost: true, claimedTwelfths: null }]),
+    ],
+  }));
+  const byTwelfths = deriveWebGuestSettlementState(brotherBill({
+    activeParticipantId: JAY,
+    participants: [
+      { id: ADAM, isHost: true, isPaid: true },
+      { id: JAY, isHost: false, isPaid: false },
+    ],
+    items: [
+      brotherItem(1050, [{ id: JAY, isHost: false, claimedTwelfths: 12 }]),
+      brotherItem(1200),
+      brotherItem(1250),
+      brotherItem(1400, [{ id: ADAM, isHost: true, claimedTwelfths: 12 }]),
+    ],
+  }));
+  assertEqual(open.unclaimedPence, 3500);
+  assertEqual(open.yourSharePence, 0);
+  assertEqual(open.progressRatio, 0.25);
+  assertEqual(claimed.unclaimedPence, 2450);
+  assertEqual(claimed.yourSharePence, 1050);
+  assertEqual(claimed.activeGuestSharePence, 1050);
+  assertEqual(claimed.isSettled, false);
+  assertEqual(claimed.claimedItemsCount, 2);
+  assertEqual(claimed.progressRatio, 0.5);
+  assertEqual(open.leftToClaimPence - claimed.leftToClaimPence, 1050);
+  assertEqual(byTwelfths.yourSharePence, claimed.yourSharePence);
+  assertEqual(byTwelfths.unclaimedPence, claimed.unclaimedPence);
+});
+
+it('prices a 2-way split of an already claimed £14 item at £7 without settling the bill', () => {
+  const state = deriveWebGuestSettlementState(brotherBill({
+    activeParticipantId: JAY,
+    participants: [
+      { id: ADAM, isHost: true, isPaid: true },
+      { id: JAY, isHost: false, isPaid: false },
+    ],
+    items: [
+      brotherItem(1050),
+      brotherItem(1200),
+      brotherItem(1250),
+      brotherItem(1400, [
+        { id: ADAM, isHost: true, claimedTwelfths: null, createdAt: '2026-01-01T00:00:00.000Z' },
+        { id: JAY, isHost: false, claimedTwelfths: null, createdAt: '2026-01-01T00:00:01.000Z' },
+      ]),
+    ],
+  }));
+  assertEqual(state.yourSharePence, 700);
+  assertEqual(state.unclaimedPence, 3500);
+  assertEqual(state.unpaidGuestPence, 700);
+  assertEqual(state.isSettled, false);
+  assertEqual(state.status, 'in_progress');
+  assertEqual(state.claimedItemsCount, 1);
+  assertEqual(state.progressRatio, 0.25);
+  assertEqual(state.subLabel, '£35.00 unclaimed · £7.00 left to pay Adam');
+});
+
+it('keeps a fully claimed unpaid guest bill out of All settled', () => {
+  const state = deriveWebGuestSettlementState(brotherBill({
+    activeParticipantId: JAY,
+    participants: [
+      { id: ADAM, isHost: true, isPaid: true },
+      { id: JAY, isHost: false, isPaid: false },
+    ],
+    items: [
+      brotherItem(1050, [{ id: JAY, claimedTwelfths: 12 }]),
+      brotherItem(1200, [{ id: JAY, claimedTwelfths: 12 }]),
+      brotherItem(1250, [{ id: JAY, claimedTwelfths: 12 }]),
+      brotherItem(1400, [{ id: ADAM, isHost: true, claimedTwelfths: 12 }]),
+    ],
+  }));
+  assertEqual(state.unclaimedPence, 0);
+  assertTrue(state.unpaidGuestPence > 0, 'the guest still owes their items');
+  assertEqual(state.unpaidGuestPence, 3500);
+  assertEqual(state.isSettled, false);
+  assertEqual(state.status, 'awaiting_payment');
+  assertEqual(state.statusLabel, 'Awaiting payment');
+  assertEqual(state.subLabel, '£35.00 left to pay Adam');
+  assertEqual(state.yourSharePence, 3500);
+  assertEqual(state.claimedItemsCount, 4);
+});
+
+it('settles the guest bill only when every item is claimed and every guest has paid', () => {
+  const state = deriveWebGuestSettlementState(brotherBill({
+    activeParticipantId: JAY,
+    participants: [
+      { id: ADAM, isHost: true, isPaid: true },
+      { id: JAY, isHost: false, isPaid: true },
+    ],
+    items: [
+      brotherItem(1050, [{ id: JAY, claimedTwelfths: 12 }]),
+      brotherItem(1200, [{ id: JAY, claimedTwelfths: 12 }]),
+      brotherItem(1250, [{ id: JAY, claimedTwelfths: 12 }]),
+      brotherItem(1400, [{ id: ADAM, isHost: true, claimedTwelfths: 12 }]),
+    ],
+  }));
+  assertEqual(state.unclaimedPence, 0);
+  assertEqual(state.unpaidGuestPence, 0);
+  assertEqual(state.claimedItemsCount, 4);
+  assertEqual(state.totalItemsCount, 4);
+  assertEqual(state.isSettled, true);
+  assertEqual(state.status, 'all_settled');
+  assertEqual(state.statusLabel, 'All settled');
+  assertEqual(state.subLabel, 'Everyone paid');
+  assertEqual(state.progressRatio, 1);
+  assertEqual(state.progressFill, '100%');
+});
+
+it('adds service on a zero header and keeps a stored total that already includes it', () => {
+  const items = [
+    brotherItem(1400, [{ id: ADAM, isHost: true, claimedTwelfths: null }]),
+    brotherItem(1050, [{ id: JAY, claimedTwelfths: 12 }]),
+    brotherItem(1200),
+    brotherItem(1250),
+  ];
+  const people = [
+    { id: ADAM, isHost: true, isPaid: true },
+    { id: JAY, isHost: false, isPaid: false },
+  ];
+  const fromLines = deriveWebGuestSettlementState({
+    totalPence: 0,
+    claimableSubtotalPence: 0,
+    serviceChargePence: 490,
+    payerName: 'Adam',
+    payerId: ADAM,
+    activeParticipantId: JAY,
+    participants: people,
+    items,
+  });
+  const fromHeader = deriveWebGuestSettlementState({
+    totalPence: 5390,
+    claimableSubtotalPence: 0,
+    serviceChargePence: 490,
+    payerName: 'Adam',
+    payerId: ADAM,
+    activeParticipantId: JAY,
+    participants: people,
+    items,
+  });
+  assertEqual(fromLines.billTotalPence, 5390);
+  assertEqual(fromHeader.billTotalPence, 5390);
+  assertEqual(fromLines.yourSharePence, 1155);
+  assertEqual(fromHeader.yourSharePence, 1155);
+  assertEqual(fromLines.unclaimedPence, 2695);
+  assertEqual(fromLines.isSettled, false);
+});
+
+it('keeps a positive stored total that is lower than the line items', () => {
+  const state = deriveWebGuestSettlementState(brotherBill({
+    totalPence: 4500,
+    discountPence: 400,
+  }));
+  assertEqual(state.billTotalPence, 4500);
+  assertEqual(state.isSettled, false);
+  assertTrue(state.unclaimedPence > 0, 'the unpaid items stay open');
+});
+
+it('prices one unit of a 3× line instead of the whole line', () => {
+  const state = deriveWebGuestSettlementState({
+    totalPence: 0,
+    claimableSubtotalPence: 0,
+    payerName: 'Adam',
+    payerId: ADAM,
+    activeParticipantId: JAY,
+    participants: [
+      { id: ADAM, isHost: true, isPaid: true },
+      { id: JAY, isHost: false, isPaid: false },
+    ],
+    items: [{
+      lineTotalPence: 3750,
+      quantity: 3,
+      claimedBy: [{ id: JAY, claimedTwelfths: 12 }],
+    }],
+  });
+  assertEqual(state.billTotalPence, 3750);
+  assertEqual(state.yourSharePence, 1250);
+  assertEqual(state.unclaimedPence, 2500);
+  assertEqual(state.claimedItemsCount, 0);
+  assertEqual(state.isSettled, false);
+});
+
+it('wires the guest page hero to the web settlement adapter', () => {
+  const screen = fs.readFileSync(`${process.cwd()}/src/app/s/[token].tsx`, 'utf8');
+  assertTrue(screen.includes('deriveWebGuestSettlementState('), 'the guest page derives settlement in one place');
+  assertTrue(screen.includes('billTotalPence'), 'bill total comes from the adapter');
+  assertTrue(screen.includes('leftToClaimPence'), 'left to claim comes from the adapter');
+  assertTrue(screen.includes('leftToPayHostPence'), 'left to pay the host comes from the adapter');
+  assertTrue(screen.includes('yourSharePence'), 'your share comes from the adapter');
+  assertTrue(screen.includes('progressFill'), 'the progress bar fill comes from the adapter');
+  assertTrue(screen.includes('formatWebGuestProgressLabel('), 'the status line is a pure helper');
+  assertTrue(!screen.includes('summary?.isFullySettled'), 'a zero ledger mirror cannot mark the bill settled');
+  assertTrue(!screen.includes('summary?.grandTotalPence'), 'a zero grand total mirror is not the bill total');
+  assertTrue(!screen.includes('summary?.unclaimedTotalPence'), 'left to claim is not the ledger mirror');
+  assertTrue(!screen.includes('owedToHostPence'), 'the sub-label is not the ledger owed figure');
+  assertTrue(!screen.includes('claimedPct'), 'the bar is not an inline percent');
+  assertTrue(screen.includes('splitButtonLabel'), 'equal-split controls stay on the row');
+  assertTrue(screen.includes('webGuestEqualSplitPayload'), 'Split still sends an equal-split join');
 });
 
 let failed = 0;

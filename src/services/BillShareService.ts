@@ -79,6 +79,7 @@ export type SharedBill = {
     vatPence: number;
     serviceChargeAmount: number;
     serviceChargePence: number;
+    tipPence: number;
     serviceChargeRate: number | null;
     totalAmount: number;
     totalPence: number;

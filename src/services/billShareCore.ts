@@ -174,6 +174,7 @@ export function parseSharedBill(value: unknown): SharedBill {
       vatPence: pence(bill.vat_pence),
       serviceChargeAmount: money(bill.service_charge_amount),
       serviceChargePence: pence(bill.service_charge_pence),
+      tipPence: pence(bill.tip_pence),
       serviceChargeRate: bill.service_charge_rate == null ? null : money(bill.service_charge_rate),
       totalAmount: money(bill.total_amount),
       totalPence: pence(bill.total_pence),

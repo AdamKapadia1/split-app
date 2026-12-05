@@ -7,6 +7,7 @@
 
 import { activeClaimPence, TICKS_PER_UNIT } from '@/utils/ledgerMath';
 import { formatPence, toMinorUnits } from '@/utils/money';
+import { equalSplitTickShares } from '@/utils/webGuestClaim';
 
 export type ReceiptSettlementStatus = 'all_settled' | 'unclaimed' | 'awaiting_payment' | 'in_progress';
 
@@ -214,6 +215,160 @@ export function deriveReceiptSettlementState(input: DeriveReceiptSettlementInput
     subLabel: settlementSubLabel({ status, unclaimedCents, unpaidGuestCents, payerName }),
     heroLabel: `${formatPence(amountLeftCents)} left`,
   };
+}
+
+const WEB_GUEST_TWELFTHS_PER_UNIT = 12;
+
+export type WebGuestSettlementClaim = {
+  id: string;
+  isHost?: boolean;
+  /** Null is an equal-split seat. A number is twelfths of one unit. */
+  claimedTwelfths?: number | null;
+  createdAt?: string | null;
+  status?: SettlementClaimStatus;
+};
+
+export type WebGuestSettlementItem = {
+  id?: string;
+  lineTotalPence?: number | null;
+  unitPricePence?: number | null;
+  quantity?: number | null;
+  complimentary?: boolean;
+  claimedBy?: readonly WebGuestSettlementClaim[];
+};
+
+export type WebGuestSettlementParticipant = {
+  id: string;
+  isHost?: boolean;
+  isPaid?: boolean;
+};
+
+/**
+ * Web guest payload. Zero header mirrors are inputs so they can be ignored.
+ * `claimableSubtotalPence` never replaces a positive line-item sum.
+ */
+export type WebGuestSettlementInput = {
+  totalPence?: number | null;
+  grandTotalPence?: number | null;
+  claimableSubtotalPence?: number | null;
+  /** Major units (pounds), the same shape as `total_amount`. */
+  totalAmount?: number | null;
+  serviceChargePence?: number | null;
+  taxPence?: number | null;
+  tipPence?: number | null;
+  discountPence?: number | null;
+  payerName?: string | null;
+  payerId?: string | null;
+  activeParticipantId?: string | null;
+  participants?: readonly WebGuestSettlementParticipant[];
+  items?: readonly WebGuestSettlementItem[];
+};
+
+export type WebGuestSettlementState = {
+  billTotalPence: number;
+  leftToClaimPence: number;
+  unclaimedPence: number;
+  leftToPayHostPence: number;
+  amountLeftToPayHostPence: number;
+  yourSharePence: number;
+  activeGuestSharePence: number;
+  yourItemsPence: number;
+  yourServicePence: number;
+  unpaidGuestPence: number;
+  totalClaimedPence: number;
+  claimedItemsCount: number;
+  totalItemsCount: number;
+  progressRatio: number;
+  progressFill: string;
+  isSettled: boolean;
+  status: ReceiptSettlementStatus;
+  statusLabel: string;
+  pillLabel: string;
+  pillTone: SettlementPillTone;
+  subLabel: string;
+  progressLabel: string;
+};
+
+export type WebGuestProgressLabelInput = {
+  claimedItemsCount: number;
+  totalItemsCount: number;
+  unclaimedPence: number;
+  leftToPayHostPence: number;
+  isSettled: boolean;
+  payerName?: string | null;
+};
+
+/**
+ * Guest-link settlement. Line items feed `deriveReceiptSettlementState`.
+ * A stored total of 0 cannot collapse the bill or mark it settled.
+ */
+export function deriveWebGuestSettlementState(input: WebGuestSettlementInput): WebGuestSettlementState {
+  const participants = input.participants ?? [];
+  const payerId = resolveWebGuestPayerId(input);
+  const payerName = input.payerName?.trim() || 'Host';
+  const activeId = input.activeParticipantId?.trim() || null;
+  const lines = webGuestLines(input, participants, payerId);
+  const lineItemsSumPence = lines.reduce((sum, line) => sum + line.lineTotalCents, 0);
+  const billTotalPence = webGuestBillTotalPence(input, lineItemsSumPence);
+  const settled = deriveReceiptSettlementState({
+    totalCents: billTotalPence,
+    payerName,
+    payerId,
+    items: lines,
+  });
+  const isSettled = settled.totalItemsCount > 0
+    && settled.claimedItemsCount === settled.totalItemsCount
+    && settled.unclaimedPence === 0
+    && settled.unpaidGuestPence === 0;
+  const status = webGuestStatus({
+    isSettled,
+    unclaimedPence: settled.unclaimedPence,
+    unpaidGuestPence: settled.unpaidGuestPence,
+  });
+  const leftToPayHostPence = isSettled ? 0 : settled.unpaidGuestPence;
+  const share = webGuestActiveShare(lines, activeId, billTotalPence, lineItemsSumPence);
+  const progressRatio = settled.totalItemsCount > 0
+    ? settled.claimedItemsCount / settled.totalItemsCount
+    : 0;
+  const labelInput: WebGuestProgressLabelInput = {
+    claimedItemsCount: settled.claimedItemsCount,
+    totalItemsCount: settled.totalItemsCount,
+    unclaimedPence: settled.unclaimedPence,
+    leftToPayHostPence,
+    isSettled,
+    payerName,
+  };
+  const statusLabel = webGuestStatusLabel(status, settled.unclaimedItemsCount);
+  return {
+    billTotalPence,
+    leftToClaimPence: settled.unclaimedPence,
+    unclaimedPence: settled.unclaimedPence,
+    leftToPayHostPence,
+    amountLeftToPayHostPence: leftToPayHostPence,
+    yourSharePence: share.totalPence,
+    activeGuestSharePence: share.totalPence,
+    yourItemsPence: share.itemsPence,
+    yourServicePence: share.servicePence,
+    unpaidGuestPence: settled.unpaidGuestPence,
+    totalClaimedPence: settled.totalClaimedCents,
+    claimedItemsCount: settled.claimedItemsCount,
+    totalItemsCount: settled.totalItemsCount,
+    progressRatio,
+    progressFill: progressFillFromRatio(progressRatio),
+    isSettled,
+    status,
+    statusLabel,
+    pillLabel: statusLabel,
+    pillTone: pillTone(status),
+    subLabel: webGuestSubLabel(labelInput),
+    progressLabel: formatWebGuestProgressLabel(labelInput),
+  };
+}
+
+/** Items claimed, then either the unclaimed amount, what guests still owe, or both. */
+export function formatWebGuestProgressLabel(input: WebGuestProgressLabelInput): string {
+  const count = `${nonNegative(input.claimedItemsCount)} of ${nonNegative(input.totalItemsCount)} items claimed`;
+  return `${count} · ${webGuestSubLabel(input)}`;
 }
 
 export type GroupSettlementStatus = 'empty' | 'all_settled' | 'unclaimed' | 'awaiting_payment' | 'in_progress';
@@ -987,6 +1142,253 @@ function optionalInt(value: unknown): number | null {
   if (typeof value === 'number' && Number.isFinite(value)) return Math.trunc(value);
   if (typeof value === 'string' && /^-?\d+$/.test(value.trim())) return Number(value.trim());
   return null;
+}
+
+function webGuestBillTotalPence(input: WebGuestSettlementInput, lineItemsSumPence: number): number {
+  const lines = nonNegative(lineItemsSumPence);
+  const netCharges = nonNegative(input.serviceChargePence ?? 0)
+    + nonNegative(input.taxPence ?? 0)
+    + nonNegative(input.tipPence ?? 0)
+    - nonNegative(input.discountPence ?? 0);
+  const header = firstPositivePence([
+    input.totalPence,
+    input.grandTotalPence,
+    majorUnitsToPence(input.totalAmount),
+  ]);
+  // Any positive stored total is the bill, including one reduced by a discount.
+  // Zero or missing totals fall back to the lines plus service, tax, and tip.
+  // A zero claimable_subtotal_pence never replaces those lines.
+  if (header > 0) return header;
+  if (lines > 0) return Math.max(0, lines + netCharges);
+  const claimableMirror = nonNegative(input.claimableSubtotalPence ?? 0);
+  if (claimableMirror > 0) return Math.max(0, claimableMirror + netCharges);
+  return Math.max(0, netCharges);
+}
+
+function webGuestLines(
+  input: WebGuestSettlementInput,
+  participants: readonly WebGuestSettlementParticipant[],
+  payerId: string | null,
+): SettlementItemInput[] {
+  const lines: SettlementItemInput[] = [];
+  for (const item of input.items ?? []) {
+    if (item.complimentary === true) continue;
+    const quantity = Math.max(1, Math.trunc(Number(item.quantity ?? 1)) || 1);
+    const totalTicks = quantity * TICKS_PER_UNIT;
+    const claims = webGuestClaimTicks(item, quantity).map((row) => {
+      const source = (item.claimedBy ?? []).find((claim) => claim.id === row.id);
+      const isHost = webGuestClaimIsHost(source, row.id, participants, payerId);
+      const paid = isHost || webGuestClaimIsPaid(source, row.id, participants, payerId);
+      return {
+        participantId: row.id,
+        isHost,
+        ticks: row.ticks,
+        status: paid ? 'paid' as const : 'claimed' as const,
+      };
+    });
+    lines.push({
+      id: item.id,
+      lineTotalCents: webGuestLinePence(item),
+      totalTicks,
+      claims,
+    });
+  }
+  return lines;
+}
+
+function webGuestLinePence(item: WebGuestSettlementItem): number {
+  const stored = nonNegative(item.lineTotalPence ?? 0);
+  if (stored > 0) return stored;
+  const quantity = Math.max(1, Math.trunc(Number(item.quantity ?? 1)) || 1);
+  const unit = nonNegative(item.unitPricePence ?? 0);
+  return unit > 0 ? unit * quantity : 0;
+}
+
+function webGuestClaimTicks(
+  item: WebGuestSettlementItem,
+  quantity: number,
+): { id: string; ticks: number }[] {
+  const totalTicks = Math.max(1, quantity) * TICKS_PER_UNIT;
+  const seen = new Set<string>();
+  const claims = (item.claimedBy ?? []).filter((claim) => {
+    const id = claim.id.trim();
+    if (!id || seen.has(id)) return false;
+    seen.add(id);
+    return true;
+  });
+  if (claims.length === 0) return [];
+  const allEqual = claims.every((claim) => claim.claimedTwelfths == null);
+  if (allEqual && totalTicks <= TICKS_PER_UNIT) {
+    return capShareTicks(equalSplitTickShares(claims.map((claim) => ({
+      participantId: claim.id.trim(),
+      createdAt: claim.createdAt ?? '',
+    })), quantity).map((row) => ({ id: row.participantId, ticks: row.ticks })), totalTicks);
+  }
+  let left = totalTicks;
+  const rows: { id: string; ticks: number }[] = [];
+  for (const claim of claims) {
+    const oneUnit = Math.min(TICKS_PER_UNIT, left);
+    const fraction = claim.claimedTwelfths;
+    const wanted = fraction == null
+      ? (totalTicks > TICKS_PER_UNIT ? oneUnit : left)
+      : Math.trunc((Math.max(0, Math.trunc(fraction)) * TICKS_PER_UNIT) / WEB_GUEST_TWELFTHS_PER_UNIT);
+    const ticks = Math.max(0, Math.min(left, wanted));
+    left -= ticks;
+    if (ticks > 0) rows.push({ id: claim.id.trim(), ticks });
+  }
+  return rows;
+}
+
+function capShareTicks(rows: readonly { id: string; ticks: number }[], totalTicks: number): { id: string; ticks: number }[] {
+  let used = 0;
+  const capped: { id: string; ticks: number }[] = [];
+  for (const row of rows) {
+    const room = totalTicks - used;
+    if (room <= 0) break;
+    const ticks = Math.min(room, nonNegative(row.ticks));
+    used += ticks;
+    if (ticks > 0) capped.push({ id: row.id, ticks });
+  }
+  return capped;
+}
+
+function webGuestActiveShare(
+  lines: readonly SettlementItemInput[],
+  activeId: string | null,
+  billTotalPence: number,
+  lineItemsSumPence: number,
+): { itemsPence: number; servicePence: number; totalPence: number } {
+  const shares = new Map<string, number>();
+  let lineSum = 0;
+  for (const line of lines) {
+    const lineTotal = nonNegative(line.lineTotalCents);
+    lineSum += lineTotal;
+    const totalTicks = Math.max(1, Math.trunc(line.totalTicks ?? 1) || 1);
+    const priced = activeClaimPence({
+      lineTotalPence: lineTotal,
+      totalTicks,
+      claims: (line.claims ?? []).map((claim) => ({
+        id: claim.participantId,
+        ticks: nonNegative(claim.ticks ?? 0),
+      })).filter((claim) => claim.ticks > 0),
+    });
+    for (const share of priced.claims) {
+      shares.set(share.id, (shares.get(share.id) ?? 0) + share.allocatedPence);
+    }
+  }
+  const adjustments = webGuestAdjustmentShares(billTotalPence, lineSum > 0 ? lineSum : lineItemsSumPence, shares);
+  const itemsPence = activeId ? (shares.get(activeId) ?? 0) : 0;
+  const servicePence = activeId ? (adjustments.get(activeId) ?? 0) : 0;
+  return {
+    itemsPence,
+    servicePence,
+    totalPence: Math.max(0, itemsPence + servicePence),
+  };
+}
+
+function webGuestAdjustmentShares(
+  billTotalPence: number,
+  lineSum: number,
+  shares: ReadonlyMap<string, number>,
+): Map<string, number> {
+  const result = new Map<string, number>();
+  const rows = [...shares.entries()]
+    .filter(([, pence]) => pence > 0)
+    .sort((left, right) => (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0));
+  const claimed = rows.reduce((sum, [, pence]) => sum + pence, 0);
+  const unclaimed = Math.max(0, lineSum - claimed);
+  const weights = [...rows.map(([, pence]) => pence), unclaimed];
+  const delta = billTotalPence - lineSum;
+  if (delta === 0 || weights.every((weight) => weight <= 0)) return result;
+  const parts = allocateByWeight(Math.abs(delta), weights);
+  rows.forEach(([id, pence], index) => {
+    const part = parts[index] ?? 0;
+    result.set(id, delta > 0 ? part : -Math.min(pence, part));
+  });
+  return result;
+}
+
+function webGuestStatus(input: {
+  isSettled: boolean;
+  unclaimedPence: number;
+  unpaidGuestPence: number;
+}): ReceiptSettlementStatus {
+  if (input.isSettled) return 'all_settled';
+  if (input.unclaimedPence > 0 && input.unpaidGuestPence === 0) return 'unclaimed';
+  if (input.unclaimedPence === 0 && input.unpaidGuestPence > 0) return 'awaiting_payment';
+  if (input.unclaimedPence > 0 && input.unpaidGuestPence > 0) return 'in_progress';
+  return 'unclaimed';
+}
+
+function webGuestStatusLabel(status: ReceiptSettlementStatus, unclaimedItemsCount: number): string {
+  if (status === 'unclaimed' && unclaimedItemsCount <= 0) return 'Open bill';
+  return pillLabel(status, unclaimedItemsCount);
+}
+
+function webGuestSubLabel(input: WebGuestProgressLabelInput): string {
+  if (input.isSettled) return 'Everyone paid';
+  const payerName = input.payerName?.trim() || 'Host';
+  const parts: string[] = [];
+  if (input.unclaimedPence > 0) parts.push(`${formatPence(input.unclaimedPence)} unclaimed`);
+  if (input.leftToPayHostPence > 0) parts.push(`${formatPence(input.leftToPayHostPence)} left to pay ${payerName}`);
+  if (parts.length > 0) return parts.join(' · ');
+  return 'Everyone paid';
+}
+
+function resolveWebGuestPayerId(input: WebGuestSettlementInput): string | null {
+  const explicit = input.payerId?.trim() ?? '';
+  if (explicit) return explicit;
+  const host = input.participants?.find((person) => person.isHost === true && person.id.trim());
+  if (host) return host.id.trim();
+  for (const item of input.items ?? []) {
+    const claim = item.claimedBy?.find((entry) => entry.isHost === true && entry.id.trim());
+    if (claim) return claim.id.trim();
+  }
+  return null;
+}
+
+function webGuestClaimIsHost(
+  claim: WebGuestSettlementClaim | undefined,
+  id: string,
+  participants: readonly WebGuestSettlementParticipant[],
+  payerId: string | null,
+): boolean {
+  if (claim?.isHost === true) return true;
+  if (payerId != null && id === payerId) return true;
+  return participants.some((person) => person.id === id && person.isHost === true);
+}
+
+function webGuestClaimIsPaid(
+  claim: WebGuestSettlementClaim | undefined,
+  id: string,
+  participants: readonly WebGuestSettlementParticipant[],
+  payerId: string | null,
+): boolean {
+  if (claim?.status === 'paid' || claim?.status === 'settled') return true;
+  if (payerId != null && id === payerId) return true;
+  const person = participants.find((entry) => entry.id === id);
+  return person?.isHost === true || person?.isPaid === true;
+}
+
+function progressFillFromRatio(ratio: number): string {
+  if (!Number.isFinite(ratio) || ratio <= 0) return '0%';
+  const percent = Math.round(Math.min(1, ratio) * 100);
+  return `${percent}%`;
+}
+
+function majorUnitsToPence(amount: number | null | undefined): number {
+  if (amount == null) return 0;
+  const numeric = Number(amount);
+  if (!Number.isFinite(numeric) || numeric <= 0) return 0;
+  return toMinorUnits(numeric);
+}
+
+function firstPositivePence(values: readonly (number | null | undefined)[]): number {
+  for (const value of values) {
+    const next = nonNegative(value ?? 0);
+    if (next > 0) return next;
+  }
+  return 0;
 }
 
 function nonNegative(value: number): number {
