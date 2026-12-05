@@ -21,6 +21,7 @@ import { canSettleBill, type ServiceAssignment } from '@/utils/receiptLedger';
 import { canPersistReceiptSplits, groupSplitSaveRows, sharesFromCanonicalLedger } from '@/utils/receiptSplitSave';
 import { participantShareLabel } from '@/utils/receiptViewModel';
 import { resolvedLineTotalCents } from '@/utils/receiptSettlementState';
+import { bannerForHostAction, homeBannerParams } from '@/utils/homeBanner';
 import { assignItemsBalanceCopy, assignItemsFooterPence, canonicalUnassignedPence, footerCanSettle, participantSharePaid, splitFooterCta, splitParticipantTotals } from '@/utils/splitFooter';
 import { itemLinePence, itemSplitMode, itemTotalTicks, remainingCapacityLabel, unitStepperLabel } from '@/utils/splitAssignment';
 import { claimGuestsFromClaims, mergeSplitRoster, serviceSeatFor, type ShareSeat, type SplitPerson } from '@/utils/splitRoster';
@@ -520,7 +521,20 @@ export default function SplitScreen() {
     } catch {
       // Already at the root of the stack.
     }
-    router.replace('/(tabs)');
+    const banner = bannerForHostAction({
+      action: 'save',
+      merchant: bill.merchant_name?.trim() || 'Bill',
+      receiptId: bill.id,
+      totalPence: printedMinor,
+      remainingPence: unassignedMinor,
+      unclaimedPence: unassignedMinor,
+      isSettled: false,
+      hostSharePence: 0,
+    });
+    router.replace({
+      pathname: '/(tabs)',
+      params: homeBannerParams(banner?.kind === 'settled' ? null : banner),
+    });
   }
 
   async function settleBill() {
@@ -555,6 +569,18 @@ export default function SplitScreen() {
       ));
       successHaptic();
       const merchant = bill.merchant_name?.trim() || 'Bill';
+      const hostPerson = people.find((person) => person.isYou);
+      const hostSharePence = hostPerson ? (ledger.totals[hostPerson.key]?.totalMinor ?? 0) : 0;
+      const banner = bannerForHostAction({
+        action: 'settle',
+        merchant,
+        receiptId: bill.id,
+        totalPence: printedMinor,
+        remainingPence: unassignedMinor,
+        unclaimedPence: unassignedMinor,
+        isSettled: gate.ok && unassignedMinor === 0 && printedMinor > 0,
+        hostSharePence,
+      });
       try {
         router.dismissAll();
       } catch {
@@ -562,11 +588,7 @@ export default function SplitScreen() {
       }
       router.replace({
         pathname: '/(tabs)',
-        params: {
-          settledNotice: '1',
-          settledMerchant: merchant,
-          settledMinor: String(printedMinor),
-        },
+        params: homeBannerParams(banner?.kind === 'settled' ? banner : null),
       });
     } catch (error) {
       setNotice(mapErrorToUserMessage(error, 'Could not settle this bill.'));

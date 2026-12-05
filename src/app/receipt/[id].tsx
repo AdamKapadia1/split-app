@@ -29,6 +29,7 @@ import { theme } from '@/theme/theme';
 import type { Item, Receipt, Split } from '@/types/database.types';
 import { mapErrorToUserMessage, mapSettlementNudgeError } from '@/utils/errorMapper';
 import { logger } from '@/utils/logger';
+import { bannerForHostAction, homeBannerParams } from '@/utils/homeBanner';
 import { formatPence, toMinorUnits } from '@/utils/money';
 import {
   buildCanonicalLedgerSummary,
@@ -564,7 +565,19 @@ export default function ReceiptLedgerScreen() {
       } catch {
         // Simulators and devices without a haptic engine.
       }
-      showConfirmNotice(confirmItemsSuccessMessage(confirmedCents, unclaimedCents));
+      const homeBanner = bannerForHostAction({
+        action: 'confirm',
+        merchant: receiptData.receipt.restaurant_name || receiptData.receipt.merchant_name || 'Bill',
+        receiptId: receiptData.receipt.id,
+        totalPence: Math.max(0, confirmedCents) + Math.max(0, unclaimedCents),
+        remainingPence: unclaimedCents,
+        unclaimedPence: unclaimedCents,
+        isSettled: false,
+        hostSharePence: confirmedCents,
+      });
+      if (homeBanner?.kind !== 'settled') {
+        showConfirmNotice(confirmItemsSuccessMessage(confirmedCents, unclaimedCents));
+      }
     } catch (error) {
       const message = error instanceof BillShareServiceError
         ? error.message
@@ -633,6 +646,26 @@ export default function ReceiptLedgerScreen() {
       setShareToken(enabled.shareToken);
       setShareEnabled(true);
       const merchant = receiptData.receipt.restaurant_name || receiptData.receipt.merchant_name || 'your bill';
+      const shareTotalPence = Math.max(
+        receiptData.receipt.grand_total_pence ?? 0,
+        toMinorUnits(Number(receiptData.receipt.total_amount || 0)),
+      );
+      const shareRemainingPence = Math.max(
+        remoteSummary?.unclaimedTotalPence ?? 0,
+        remoteSummary?.unpaidByGuestsPence ?? 0,
+      );
+      const shareBanner = bannerForHostAction({
+        action: 'share',
+        merchant,
+        receiptId: receiptData.receipt.id,
+        totalPence: shareTotalPence,
+        remainingPence: shareRemainingPence,
+        unclaimedPence: remoteSummary?.unclaimedTotalPence ?? 0,
+        unpaidPence: remoteSummary?.unpaidByGuestsPence ?? 0,
+        isSettled: false,
+        hostSharePence: 0,
+      });
+      if (shareBanner?.kind === 'settled') return;
       const pounds = (toMinorUnits(Number(receiptData.receipt.total_amount || 0)) / 100).toFixed(2);
       const shareUrl = shareBillUrl(enabled.shareToken);
       await Share.share({
@@ -1104,7 +1137,17 @@ export default function ReceiptLedgerScreen() {
       ));
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       if (settled) {
-        const printedMinor = receipt.grand_total_pence ?? toMinorUnits(Number(receipt.total_amount || 0));
+        const banner = bannerForHostAction({
+          action: 'settle',
+          merchant: merchantName,
+          receiptId: receipt.id,
+          totalPence: settlement.totalPence,
+          remainingPence: settlement.amountLeftPence,
+          unclaimedPence: settlement.unclaimedPence,
+          unpaidPence: settlement.unpaidGuestPence,
+          isSettled: settlement.isSettled,
+          hostSharePence: confirmShare.totalPence,
+        });
         try {
           router.dismissAll();
         } catch {
@@ -1112,11 +1155,7 @@ export default function ReceiptLedgerScreen() {
         }
         router.replace({
           pathname: '/(tabs)',
-          params: {
-            settledNotice: '1',
-            settledMerchant: merchantName,
-            settledMinor: String(printedMinor),
-          },
+          params: homeBannerParams(banner?.kind === 'settled' ? banner : null),
         });
       }
     } catch (error) {

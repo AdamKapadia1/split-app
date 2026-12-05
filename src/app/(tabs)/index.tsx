@@ -1,7 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Alert, AppState, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { AccountSettingsSheet } from '@/components/AccountSettingsSheet';
@@ -31,7 +31,11 @@ import { velor, type VelorTone } from '@/theme/velorVisuals';
 import { mapErrorToUserMessage, mapSettlementNudgeError } from '@/utils/errorMapper';
 import { logger } from '@/utils/logger';
 import { formatSmartDate } from '@/utils/formatSmartDate';
-import { formatPence } from '@/utils/money';
+import {
+  EMPTY_HOME_BANNER_PARAMS,
+  HOME_BANNER_VISIBLE_MS,
+  planHomeBanner,
+} from '@/utils/homeBanner';
 import { hapticImpactLight, hapticSelection, hapticSuccess, hapticWarning } from '@/utils/haptics';
 import {
   computeHomeBalances,
@@ -118,10 +122,18 @@ function toBalanceReceipt(receipt: HomeFeedReceipt): HomeBalanceReceipt {
 
 export default function HomeScreen() {
   const router = useRouter();
-  const params = useLocalSearchParams<{ settledNotice?: string; settledMerchant?: string; settledMinor?: string }>();
-  const settledMinor = Array.isArray(params.settledMinor) ? params.settledMinor[0] : params.settledMinor;
-  const settledMerchant = Array.isArray(params.settledMerchant) ? params.settledMerchant[0] : params.settledMerchant;
-  const showSettledNotice = (Array.isArray(params.settledNotice) ? params.settledNotice[0] : params.settledNotice) === '1';
+  const params = useLocalSearchParams<{
+    settledNotice?: string;
+    settledMerchant?: string;
+    settledMinor?: string;
+    bannerKind?: string;
+    bannerRemaining?: string;
+    bannerReceiptId?: string;
+    bannerSettled?: string;
+    bannerTotal?: string;
+    bannerUnclaimed?: string;
+    bannerUnpaid?: string;
+  }>();
   const { session, ready } = useSupabaseSession();
   const userId = session?.user.id ?? null;
   const [feed, setFeed] = useState<HomeFeedReceipt[] | null>(null);
@@ -220,6 +232,61 @@ export default function HomeScreen() {
     void load('silent');
   });
 
+  const feedPending = Boolean(userId) && feed === null;
+  const bannerDecision = planHomeBanner(params, feed, { pending: feedPending });
+  const [dismissedBannerToken, setDismissedBannerToken] = useState<string | null>(null);
+  if (bannerDecision.token === 'idle' && dismissedBannerToken !== null) {
+    setDismissedBannerToken(null);
+  }
+  const homeBanner = bannerDecision.banner
+    && dismissedBannerToken !== bannerDecision.token
+    && !bannerDecision.banner.text.includes('(£0.00) settled')
+    ? bannerDecision.banner
+    : null;
+  const bannerTokenRef = useRef(bannerDecision.token);
+  const routerRef = useRef(router);
+
+  useEffect(() => {
+    bannerTokenRef.current = bannerDecision.token;
+  }, [bannerDecision.token]);
+
+  useEffect(() => {
+    routerRef.current = router;
+  }, [router]);
+
+  const suppressHomeBanner = useCallback(() => {
+    setDismissedBannerToken(bannerTokenRef.current);
+    routerRef.current.setParams(EMPTY_HOME_BANNER_PARAMS);
+  }, []);
+
+  useEffect(() => {
+    if (!bannerDecision.clearParams) return;
+    router.setParams(EMPTY_HOME_BANNER_PARAMS);
+  }, [bannerDecision.clearParams, bannerDecision.token, router]);
+
+  const homeBannerText = homeBanner?.text ?? null;
+  useEffect(() => {
+    if (!homeBannerText) return undefined;
+    const timer = setTimeout(() => {
+      suppressHomeBanner();
+    }, HOME_BANNER_VISIBLE_MS);
+    return () => clearTimeout(timer);
+  }, [homeBannerText, suppressHomeBanner]);
+
+  useFocusEffect(useCallback(() => {
+    return () => {
+      suppressHomeBanner();
+    };
+  }, [suppressHomeBanner]));
+
+  useEffect(() => {
+    const subscription = AppState.addEventListener('change', (state) => {
+      if (state !== 'background') return;
+      suppressHomeBanner();
+    });
+    return () => subscription.remove();
+  }, [suppressHomeBanner]);
+
   const balances = feed
     ? computeHomeBalances(feed.map(toBalanceReceipt), userId)
     : EMPTY_BALANCES;
@@ -294,18 +361,14 @@ export default function HomeScreen() {
             />
           )}
         >
-          {showSettledNotice ? (
+          {homeBanner && !homeBanner.text.includes('(£0.00) settled') ? (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="Dismiss settled confirmation"
-              onPress={() => {
-                router.setParams({ settledNotice: '', settledMerchant: '', settledMinor: '' });
-              }}
+              accessibilityLabel={homeBanner.kind === 'settled' ? 'Dismiss settled confirmation' : 'Dismiss confirmation'}
+              onPress={suppressHomeBanner}
               style={styles.settledNotice}
             >
-              <Text style={styles.settledNoticeText}>
-                {`✓ ${settledMerchant || 'Bill'} (${formatPence(Number(settledMinor) || 0)}) settled`}
-              </Text>
+              <Text style={styles.settledNoticeText}>{homeBanner.text}</Text>
             </Pressable>
           ) : null}
           {error ? (
