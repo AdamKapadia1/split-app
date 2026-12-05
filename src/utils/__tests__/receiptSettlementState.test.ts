@@ -1,0 +1,433 @@
+import {
+  applyConfirmFooter,
+  confirmItemsButtonLabel,
+  confirmItemsSuccessMessage,
+  deriveConfirmItemsPhase,
+  deriveReceiptSettlementState,
+  receiptDetailSettlementInput,
+  type SettlementClaimInput,
+  type SettlementItemInput,
+} from '../receiptSettlementState';
+
+// The app tsconfig has no Node types; a typed require keeps tsc happy.
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const fs = require('fs') as { readFileSync: (path: string, encoding: 'utf8') => string };
+
+const tests: { name: string; run: () => void }[] = [];
+
+function it(name: string, run: () => void) {
+  tests.push({ name, run });
+}
+
+function assertEqual(actual: unknown, expected: unknown) {
+  const left = JSON.stringify(actual);
+  const right = JSON.stringify(expected);
+  if (left !== right) throw new Error(`expected ${right} but received ${left}`);
+}
+
+function assertTrue(value: boolean, message: string) {
+  if (!value) throw new Error(message);
+}
+
+const TICKS = 100;
+
+function line(pence: number, claims: SettlementClaimInput[] = []): SettlementItemInput {
+  return { lineTotalCents: pence, totalTicks: TICKS, claims };
+}
+
+function person(
+  participantId: string,
+  options: { isHost?: boolean; status?: SettlementClaimInput['status']; ticks?: number; cents?: number } = {},
+): SettlementClaimInput {
+  return {
+    participantId,
+    isHost: options.isHost ?? false,
+    ticks: options.ticks ?? TICKS,
+    status: options.status ?? (options.isHost ? 'paid' : 'claimed'),
+    ...(options.cents != null ? { cents: options.cents } : {}),
+  };
+}
+
+const adam = () => person('adam', { isHost: true, status: 'paid' });
+
+it('reproduces the manual £49 receipt: £35 left, not All settled', () => {
+  const state = deriveReceiptSettlementState({
+    totalCents: 4900,
+    payerName: 'Adam',
+    payerId: 'adam',
+    items: [
+      line(1400, [adam()]),
+      line(1000),
+      line(1200),
+      line(1300),
+    ],
+  });
+
+  assertEqual(state.totalCents, 4900);
+  assertEqual(state.hostClaimedCents, 1400);
+  assertEqual(state.paidGuestCents, 0);
+  assertEqual(state.unpaidGuestCents, 0);
+  assertEqual(state.totalClaimedCents, 1400);
+  assertEqual(state.unclaimedCents, 3500);
+  assertEqual(state.amountLeftCents, 3500);
+  assertEqual(state.claimedItemsCount, 1);
+  assertEqual(state.totalItemsCount, 4);
+  assertTrue(state.status !== 'all_settled', 'an open manual bill is not settled');
+  assertEqual(state.status, 'unclaimed');
+  assertEqual(state.heroLabel, '£35.00 left');
+  assertEqual(state.subLabel, '£35.00 unclaimed');
+  assertEqual(state.pillLabel, '3 items left');
+  assertTrue(state.pillLabel !== 'All settled', 'the pill cannot say All settled');
+});
+
+it('keeps an untouched receipt fully unclaimed', () => {
+  const state = deriveReceiptSettlementState({
+    totalCents: 4900,
+    payerName: 'Adam',
+    payerId: 'adam',
+    items: [line(1400), line(1200), line(1100), line(1200)],
+  });
+
+  assertEqual(state.amountLeftCents, 4900);
+  assertEqual(state.unclaimedCents, 4900);
+  assertEqual(state.hostClaimedCents, 0);
+  assertEqual(state.claimedItemsCount, 0);
+  assertEqual(state.status, 'unclaimed');
+  assertTrue(state.status !== 'all_settled', 'nothing claimed is not settled');
+  assertEqual(state.subLabel, '£49.00 unclaimed');
+  assertEqual(state.pillLabel, '4 items left');
+});
+
+it('marks a host claim plus an unpaid guest with items still open as in progress', () => {
+  const state = deriveReceiptSettlementState({
+    totalCents: 4900,
+    payerName: 'Adam',
+    payerId: 'adam',
+    items: [
+      line(1400, [adam()]),
+      line(1050, [person('jay', { status: 'unpaid' })]),
+      line(1200),
+      line(1250),
+    ],
+  });
+
+  assertEqual(state.hostClaimedCents, 1400);
+  assertEqual(state.unpaidGuestCents, 1050);
+  assertEqual(state.unclaimedCents, 2450);
+  assertEqual(state.amountLeftCents, 3500);
+  assertEqual(state.status, 'in_progress');
+  assertTrue(state.status !== 'all_settled', 'partial claims are not settled');
+  assertEqual(state.subLabel, '£24.50 unclaimed · £10.50 owed to Adam');
+  assertEqual(state.pillLabel, 'In progress');
+});
+
+it('waits on guests after every item is claimed', () => {
+  const state = deriveReceiptSettlementState({
+    totalCents: 4900,
+    payerName: 'Adam',
+    payerId: 'adam',
+    items: [
+      line(1400, [adam()]),
+      line(1500, [person('jay', { status: 'unpaid' })]),
+      line(1000, [person('jay', { status: 'claimed' })]),
+      line(1000, [person('leila', { status: 'unpaid' })]),
+    ],
+  });
+
+  assertEqual(state.hostClaimedCents, 1400);
+  assertEqual(state.unpaidGuestCents, 3500);
+  assertEqual(state.unclaimedCents, 0);
+  assertEqual(state.amountLeftCents, 3500);
+  assertEqual(state.claimedItemsCount, 4);
+  assertEqual(state.status, 'awaiting_payment');
+  assertTrue(state.status !== 'all_settled', 'unpaid guests are not settled');
+  assertEqual(state.subLabel, '£35.00 owed to Adam');
+  assertEqual(state.pillLabel, 'Awaiting payment');
+});
+
+it('leaves only the unpaid guest after another guest has paid', () => {
+  const state = deriveReceiptSettlementState({
+    totalCents: 4900,
+    payerName: 'Adam',
+    payerId: 'adam',
+    items: [
+      line(1400, [adam()]),
+      line(1200, [person('leila', { status: 'paid' })]),
+      line(1150, [person('jay', { status: 'unpaid' })]),
+      line(1150, [person('jay', { status: 'claimed' })]),
+    ],
+  });
+
+  assertEqual(state.hostClaimedCents, 1400);
+  assertEqual(state.paidGuestCents, 1200);
+  assertEqual(state.unpaidGuestCents, 2300);
+  assertEqual(state.unclaimedCents, 0);
+  assertEqual(state.amountLeftCents, 2300);
+  assertEqual(state.status, 'awaiting_payment');
+  assertEqual(state.subLabel, '£23.00 owed to Adam');
+});
+
+it('is All settled only when every item is claimed and every guest has paid', () => {
+  const state = deriveReceiptSettlementState({
+    totalCents: 4900,
+    payerName: 'Adam',
+    payerId: 'adam',
+    items: [
+      line(1400, [adam()]),
+      line(1200, [person('leila', { status: 'settled' })]),
+      line(1150, [person('jay', { status: 'paid' })]),
+      line(1150, [person('jay', { status: 'paid' })]),
+    ],
+  });
+
+  assertEqual(state.amountLeftCents, 0);
+  assertEqual(state.unclaimedCents, 0);
+  assertEqual(state.unpaidGuestCents, 0);
+  assertEqual(state.claimedItemsCount, 4);
+  assertEqual(state.totalItemsCount, 4);
+  assertEqual(state.status, 'all_settled');
+  assertEqual(state.pillLabel, 'All settled');
+  assertEqual(state.subLabel, 'Everyone paid');
+  assertEqual(state.heroLabel, '£0.00 left');
+});
+
+it('never treats an empty item list as All settled', () => {
+  const open = deriveReceiptSettlementState({
+    totalCents: 4900,
+    payerName: 'Adam',
+    payerId: 'adam',
+    items: [],
+  });
+  assertEqual(open.totalItemsCount, 0);
+  assertEqual(open.amountLeftCents, 4900);
+  assertTrue(open.status !== 'all_settled', 'no items cannot be settled');
+  assertEqual(open.status, 'unclaimed');
+
+  const zero = deriveReceiptSettlementState({
+    totalCents: 0,
+    payerName: 'Adam',
+    items: [],
+  });
+  assertEqual(zero.totalItemsCount, 0);
+  assertTrue(zero.status !== 'all_settled', 'a zero-item bill is not settled');
+});
+
+it('settles when the host claims the whole bill', () => {
+  const state = deriveReceiptSettlementState({
+    totalCents: 4900,
+    payerName: 'Adam',
+    payerId: 'adam',
+    items: [
+      line(1400, [adam()]),
+      line(1200, [adam()]),
+      line(1100, [adam()]),
+      line(1200, [adam()]),
+    ],
+  });
+
+  assertEqual(state.hostClaimedCents, 4900);
+  assertEqual(state.unclaimedCents, 0);
+  assertEqual(state.unpaidGuestCents, 0);
+  assertEqual(state.amountLeftCents, 0);
+  assertEqual(state.claimedItemsCount, 4);
+  assertEqual(state.status, 'all_settled');
+});
+
+it('folds a 1p rounding gap only after every item is fully ticked', () => {
+  const dust = deriveReceiptSettlementState({
+    totalCents: 300,
+    payerName: 'Adam',
+    payerId: 'adam',
+    items: [
+      line(100, [person('adam', { isHost: true, ticks: TICKS, cents: 99 })]),
+      line(100, [person('adam', { isHost: true, ticks: TICKS, cents: 100 })]),
+      line(100, [person('adam', { isHost: true, ticks: TICKS, cents: 100 })]),
+    ],
+  });
+  assertEqual(dust.unclaimedCents, 0);
+  assertEqual(dust.amountLeftCents, 0);
+  assertEqual(dust.hostClaimedCents, 300);
+  assertEqual(dust.status, 'all_settled');
+
+  const realPenny = deriveReceiptSettlementState({
+    totalCents: 101,
+    payerName: 'Adam',
+    payerId: 'adam',
+    items: [
+      line(1),
+      line(100, [adam()]),
+    ],
+  });
+  assertEqual(realPenny.unclaimedCents, 1);
+  assertEqual(realPenny.claimedItemsCount, 1);
+  assertEqual(realPenny.totalItemsCount, 2);
+  assertEqual(realPenny.status, 'unclaimed');
+  assertTrue(realPenny.status !== 'all_settled', 'a missing 1p item is not dust');
+});
+
+it('gives a fully claimed service gap to the people who claimed the items', () => {
+  const state = deriveReceiptSettlementState({
+    totalCents: 4900,
+    payerName: 'Adam',
+    payerId: 'adam',
+    items: [line(1000, [adam()]), line(1000, [adam()]), line(1000, [adam()]), line(1000, [adam()])],
+  });
+  assertEqual(state.hostClaimedCents, 4900);
+  assertEqual(state.unclaimedCents, 0);
+  assertEqual(state.amountLeftCents, 0);
+  assertEqual(state.status, 'all_settled');
+});
+
+it('builds the manual receipt from line prices when the pence mirror is zero', () => {
+  const state = deriveReceiptSettlementState(receiptDetailSettlementInput({
+    totalAmount: 49,
+    grandTotalPence: 0,
+    payerName: 'Adam',
+    hostId: 'adam',
+    payerId: 'adam',
+    viewerIsHost: true,
+    items: [
+      { id: 'a', lineTotalCents: 1400, quantity: 1, totalTicks: null, claimedTicks: 0, splitMode: 'single' },
+      { id: 'b', lineTotalCents: 1000, quantity: 1, totalTicks: null, claimedTicks: 0, splitMode: 'single' },
+      { id: 'c', lineTotalCents: 1200, quantity: 1, totalTicks: null, claimedTicks: 0, splitMode: 'single' },
+      { id: 'd', lineTotalCents: 1300, quantity: 1, totalTicks: null, claimedTicks: 0, splitMode: 'single' },
+    ],
+    hostSelectedIds: ['a'],
+    assigneesByItemId: {},
+    sharedItems: [],
+    participants: [],
+  }));
+
+  assertEqual(state.totalCents, 4900);
+  assertEqual(state.hostClaimedCents, 1400);
+  assertEqual(state.unclaimedCents, 3500);
+  assertEqual(state.amountLeftCents, 3500);
+  assertEqual(state.status, 'unclaimed');
+  assertEqual(state.subLabel, '£35.00 unclaimed');
+  assertTrue(state.status !== 'all_settled', 'a zero claimable mirror cannot settle the bill');
+});
+
+it('uses the same settlement helper for a scanned share with paid and unpaid guests', () => {
+  const state = deriveReceiptSettlementState(receiptDetailSettlementInput({
+    totalAmount: 49,
+    grandTotalPence: 4900,
+    payerName: 'Adam',
+    hostId: 'adam',
+    payerId: 'adam',
+    viewerIsHost: true,
+    items: [
+      { id: 'a', lineTotalCents: 1400, quantity: 1, totalTicks: null, claimedTicks: null, splitMode: 'single' },
+      { id: 'b', lineTotalCents: 1200, quantity: 1, totalTicks: null, claimedTicks: null, splitMode: 'single' },
+      { id: 'c', lineTotalCents: 1100, quantity: 1, totalTicks: null, claimedTicks: null, splitMode: 'single' },
+      { id: 'd', lineTotalCents: 1200, quantity: 1, totalTicks: null, claimedTicks: null, splitMode: 'single' },
+    ],
+    hostSelectedIds: ['a'],
+    assigneesByItemId: {},
+    sharedItems: [
+      { id: 'a', claimedBy: [{ id: 'host-seat', userId: 'adam', isHost: true, claimedTwelfths: null }] },
+      { id: 'b', claimedBy: [{ id: 'leila-seat', userId: 'leila', isHost: false, claimedTwelfths: null }] },
+      { id: 'c', claimedBy: [{ id: 'jay-seat', userId: 'jay', isHost: false, claimedTwelfths: null }] },
+      { id: 'd', claimedBy: [] },
+    ],
+    participants: [
+      { id: 'host-seat', userId: 'adam', isHost: true, isPaid: true },
+      { id: 'leila-seat', userId: 'leila', isHost: false, isPaid: true },
+      { id: 'jay-seat', userId: 'jay', isHost: false, isPaid: false },
+    ],
+  }));
+
+  assertEqual(state.hostClaimedCents, 1400);
+  assertEqual(state.paidGuestCents, 1200);
+  assertEqual(state.unpaidGuestCents, 1100);
+  assertEqual(state.unclaimedCents, 1200);
+  assertEqual(state.amountLeftCents, 2300);
+  assertEqual(state.status, 'in_progress');
+  assertEqual(state.subLabel, '£12.00 unclaimed · £11.00 owed to Adam');
+});
+
+it('walks Confirm my items through saving, confirmed, dirty, and error', () => {
+  assertEqual(deriveConfirmItemsPhase({ saving: true, failed: true, confirmed: true, dirty: true }), 'saving');
+  assertEqual(deriveConfirmItemsPhase({ saving: false, failed: false, confirmed: false, dirty: false }), 'unconfirmed');
+  assertEqual(deriveConfirmItemsPhase({ saving: false, failed: false, confirmed: true, dirty: false }), 'confirmed');
+  assertEqual(deriveConfirmItemsPhase({ saving: false, failed: false, confirmed: true, dirty: true }), 'dirty');
+  assertEqual(deriveConfirmItemsPhase({ saving: false, failed: true, confirmed: false, dirty: false }), 'error');
+
+  assertEqual(confirmItemsButtonLabel('unconfirmed', '£14.00', 1), 'Confirm my items (£14.00)');
+  assertEqual(confirmItemsButtonLabel('saving', '£14.00', 1), 'Confirming…');
+  assertEqual(confirmItemsButtonLabel('confirmed', '£14.00', 1), '✓ My items confirmed (£14.00)');
+  assertEqual(confirmItemsButtonLabel('dirty', '£14.00', 1), 'Update my items (£14.00)');
+  assertEqual(confirmItemsButtonLabel('error', '£14.00', 1), 'Confirm my items (£14.00)');
+  assertEqual(
+    confirmItemsSuccessMessage(1400, 3500),
+    'Confirmed your £14.00 share — share the link for the remaining £35.00',
+  );
+  assertEqual(confirmItemsSuccessMessage(1400, 0), 'Confirmed your £14.00 share');
+
+  const saving = applyConfirmFooter({
+    buttons: [
+      { id: 'confirm', label: 'Confirm my items (£14.00)', role: 'primary' },
+      { id: 'assign', label: 'Assign for table', role: 'secondary' },
+    ],
+    phase: 'saving',
+    amountLabel: '£14.00',
+    amountLeftCents: 3500,
+    viewerIsHost: true,
+    archived: false,
+    needsReview: false,
+    selectedCount: 1,
+  });
+  assertEqual(saving[0]?.label, 'Confirming…');
+
+  const confirmed = applyConfirmFooter({
+    buttons: [{ id: 'assign', label: 'Assign Items', role: 'primary' }],
+    phase: 'confirmed',
+    amountLabel: '£14.00',
+    amountLeftCents: 3500,
+    viewerIsHost: true,
+    archived: false,
+    needsReview: false,
+    selectedCount: 1,
+  });
+  assertEqual(confirmed.map((button) => button.label), ['Share Split Link', '✓ My items confirmed (£14.00)']);
+  assertEqual(confirmed.map((button) => button.role), ['primary', 'secondary']);
+
+  const dirty = applyConfirmFooter({
+    buttons: [
+      { id: 'confirm', label: 'Confirm my items (£14.00)', role: 'primary' },
+      { id: 'assign', label: 'Assign for table', role: 'secondary' },
+    ],
+    phase: 'dirty',
+    amountLabel: '£20.00',
+    amountLeftCents: 2900,
+    viewerIsHost: true,
+    archived: false,
+    needsReview: false,
+    selectedCount: 2,
+  });
+  assertEqual(dirty[0]?.label, 'Update my items (£20.00)');
+
+  const detail = fs.readFileSync(`${process.cwd()}/src/app/receipt/[id].tsx`, 'utf8');
+  assertTrue(detail.includes('deriveReceiptSettlementState('), 'receipt detail derives settlement in one place');
+  assertTrue(detail.includes('receiptDetailSettlementInput('), 'manual and scanned receipts share that input');
+  assertTrue(!detail.includes('summary.isFullySettled'), 'the ledger settled flag is not the hero');
+  assertTrue(!detail.includes('owedToHostPence'), 'the sub-label is not the ledger owed figure');
+  assertTrue(!detail.includes('if (!state) return'), 'a null confirm response is not swallowed');
+  assertTrue(detail.includes('confirmItemsSuccessMessage'), 'success copy comes from the state machine');
+  assertTrue(detail.includes("setConfirmError(message)"), 'confirm failures stay visible');
+});
+
+let failed = 0;
+for (const test of tests) {
+  try {
+    test.run();
+    process.stdout.write(`ok ${test.name}\n`);
+  } catch (error) {
+    failed += 1;
+    process.stderr.write(`not ok ${test.name}\n`);
+    process.stderr.write(`${error instanceof Error ? error.stack ?? error.message : 'unknown test failure'}\n`);
+  }
+}
+
+if (failed > 0) {
+  throw new Error(`${failed} receipt settlement test${failed === 1 ? '' : 's'} failed`);
+}

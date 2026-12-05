@@ -16,6 +16,8 @@ type GlossyButtonProps = {
   variant?: 'iris' | 'glass';
   icon?: keyof typeof Ionicons.glyphMap;
   loading?: boolean;
+  /** Keep the label beside the spinner. Saving states need both visible. */
+  showLabelWhileLoading?: boolean;
   disabled?: boolean;
   dimWhenDisabled?: boolean;
   compact?: boolean;
@@ -31,6 +33,7 @@ export function GlossyButton({
   variant = 'iris',
   icon,
   loading = false,
+  showLabelWhileLoading = false,
   disabled = false,
   dimWhenDisabled = true,
   compact = false,
@@ -74,11 +77,12 @@ export function GlossyButton({
         style={[styles.fill, compact ? styles.compact : styles.regular, !iris && styles.glassRim]}
       >
         {iris ? <View pointerEvents="none" style={styles.bevel} /> : <View pointerEvents="none" style={styles.glassHairline} />}
-        {loading ? (
+        {loading && !showLabelWhileLoading ? (
           <ActivityIndicator color={ink} />
         ) : (
           <View style={styles.row}>
-            {icon ? <Ionicons name={icon} size={compact ? 15 : 18} color={ink} /> : null}
+            {loading ? <ActivityIndicator color={ink} size="small" /> : null}
+            {icon && !loading ? <Ionicons name={icon} size={compact ? 15 : 18} color={ink} /> : null}
             <Text style={[styles.label, compact && styles.compactLabel, { color: ink }]} numberOfLines={2}>
               {label}
             </Text>

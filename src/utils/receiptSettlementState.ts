@@ -1,0 +1,690 @@
+/**
+ * One integer-pence settlement for receipt detail.
+ * Manual bills and scanned bills both render the hero, status pill, and
+ * confirm copy from this module. A zero claimable mirror must not collapse
+ * unclaimed items into "All settled".
+ */
+
+import { activeClaimPence, TICKS_PER_UNIT } from '@/utils/ledgerMath';
+import { formatPence, toMinorUnits } from '@/utils/money';
+
+export type ReceiptSettlementStatus = 'all_settled' | 'unclaimed' | 'awaiting_payment' | 'in_progress';
+
+export type SettlementPillTone = 'settled' | 'unclaimed' | 'awaiting' | 'progress';
+
+export type SettlementClaimStatus = 'paid' | 'settled' | 'claimed' | 'unpaid';
+
+export type SettlementClaimInput = {
+  participantId: string;
+  isHost?: boolean;
+  /** Share of the line. Omitted ticks do not count as a full claim. */
+  ticks?: number;
+  /** Explicit pence. When every claim on the line sets this, it wins over tick allocation. */
+  cents?: number;
+  status?: SettlementClaimStatus;
+};
+
+export type SettlementItemInput = {
+  id?: string;
+  lineTotalCents: number;
+  totalTicks?: number;
+  complimentary?: boolean;
+  claims?: readonly SettlementClaimInput[];
+};
+
+export type DeriveReceiptSettlementInput = {
+  totalCents: number;
+  payerName?: string;
+  payerId?: string | null;
+  items: readonly SettlementItemInput[];
+};
+
+export type ReceiptSettlementState = {
+  totalCents: number;
+  hostClaimedCents: number;
+  paidGuestCents: number;
+  unpaidGuestCents: number;
+  totalClaimedCents: number;
+  unclaimedCents: number;
+  amountLeftCents: number;
+  totalItemsCount: number;
+  claimedItemsCount: number;
+  unclaimedItemsCount: number;
+  status: ReceiptSettlementStatus;
+  pillLabel: string;
+  pillTone: SettlementPillTone;
+  subLabel: string;
+  heroLabel: string;
+};
+
+export type ConfirmItemsPhase = 'unconfirmed' | 'saving' | 'confirmed' | 'dirty' | 'error';
+
+export type SettlementFooterButton = {
+  id: 'confirm' | 'share' | 'assign' | 'confirm-none' | 'done';
+  label: string;
+  role: 'primary' | 'secondary';
+};
+
+type ItemBuckets = {
+  fullyTicked: boolean;
+  hostCents: number;
+  paidCents: number;
+  unpaidCents: number;
+  unclaimedCents: number;
+};
+
+type DraftClaim = {
+  participantId: string;
+  isHost: boolean;
+  ticks: number;
+  paid: boolean;
+};
+
+export type DetailSettlementItem = {
+  id: string;
+  lineTotalCents: number;
+  quantity: number;
+  totalTicks: number | null;
+  claimedTicks: number | null;
+  splitMode?: string | null;
+};
+
+export type DetailSharedClaim = {
+  id: string;
+  userId: string | null;
+  isHost: boolean;
+  claimedTwelfths: number | null;
+};
+
+export type DetailParticipant = {
+  id: string;
+  userId: string | null;
+  isHost: boolean;
+  isPaid: boolean;
+};
+
+export function settlementTotalCents(totalAmount: number, grandTotalPence: number | null | undefined): number {
+  const grand = Math.trunc(Number(grandTotalPence ?? 0));
+  if (Number.isFinite(grand) && grand > 0) return grand;
+  const printed = Number(totalAmount);
+  if (!Number.isFinite(printed)) return 0;
+  return Math.max(0, toMinorUnits(printed));
+}
+
+export function resolvedLineTotalCents(
+  lineTotalPence: number | null | undefined,
+  unitPrice: number,
+  quantity: number,
+): number {
+  const stored = Math.trunc(Number(lineTotalPence ?? 0));
+  if (Number.isFinite(stored) && stored > 0) return stored;
+  const qty = Math.max(1, Math.trunc(Number(quantity)) || 1);
+  const price = Number(unitPrice);
+  if (!Number.isFinite(price)) return 0;
+  return Math.max(0, toMinorUnits(price) * qty);
+}
+
+export function deriveReceiptSettlementState(input: DeriveReceiptSettlementInput): ReceiptSettlementState {
+  const totalCents = nonNegative(input.totalCents);
+  const payerName = input.payerName?.trim() || 'Host';
+  const payerId = input.payerId ?? null;
+  const lines = (input.items ?? []).filter((item) => item.complimentary !== true);
+  const buckets = lines.map((item) => itemBuckets(item, payerId));
+
+  let host = 0;
+  let paid = 0;
+  let unpaid = 0;
+  let unclaimed = 0;
+  let claimedItemsCount = 0;
+  for (const row of buckets) {
+    host += row.hostCents;
+    paid += row.paidCents;
+    unpaid += row.unpaidCents;
+    unclaimed += row.unclaimedCents;
+    if (row.fullyTicked) claimedItemsCount += 1;
+  }
+
+  const lineSum = host + paid + unpaid + unclaimed;
+  const adjustment = totalCents - lineSum;
+  if (lineSum > 0 && adjustment !== 0) {
+    const parts = allocateByWeight(Math.abs(adjustment), [host, paid, unpaid, unclaimed]);
+    if (adjustment > 0) {
+      host += parts[0] ?? 0;
+      paid += parts[1] ?? 0;
+      unpaid += parts[2] ?? 0;
+      unclaimed += parts[3] ?? 0;
+    } else {
+      host = Math.max(0, host - (parts[0] ?? 0));
+      paid = Math.max(0, paid - (parts[1] ?? 0));
+      unpaid = Math.max(0, unpaid - (parts[2] ?? 0));
+      unclaimed = Math.max(0, unclaimed - (parts[3] ?? 0));
+    }
+  }
+
+  let balanced = balanceToTotal(totalCents, host, paid, unpaid);
+  const totalItemsCount = lines.length;
+  const ticksComplete = totalItemsCount > 0 && claimedItemsCount === totalItemsCount && buckets.every((row) => row.fullyTicked);
+  if (ticksComplete && balanced.unclaimed > 0 && balanced.unclaimed <= 1) {
+    if (balanced.host > 0) balanced = { ...balanced, host: balanced.host + balanced.unclaimed, unclaimed: 0 };
+    else if (balanced.paid > 0) balanced = { ...balanced, paid: balanced.paid + balanced.unclaimed, unclaimed: 0 };
+    else balanced = { ...balanced, unpaid: balanced.unpaid + balanced.unclaimed, unclaimed: 0 };
+    balanced = balanceToTotal(totalCents, balanced.host, balanced.paid, balanced.unpaid);
+  }
+
+  const hostClaimedCents = balanced.host;
+  const paidGuestCents = balanced.paid;
+  const unpaidGuestCents = balanced.unpaid;
+  const unclaimedCents = balanced.unclaimed;
+  const totalClaimedCents = Math.min(totalCents, hostClaimedCents + paidGuestCents + unpaidGuestCents);
+  const amountLeftCents = Math.max(0, totalCents - hostClaimedCents - paidGuestCents);
+  const unclaimedItemsCount = Math.max(0, totalItemsCount - claimedItemsCount);
+  const status = settlementStatus({
+    totalItemsCount,
+    claimedItemsCount,
+    unclaimedCents,
+    unpaidGuestCents,
+    amountLeftCents,
+  });
+
+  return {
+    totalCents,
+    hostClaimedCents,
+    paidGuestCents,
+    unpaidGuestCents,
+    totalClaimedCents,
+    unclaimedCents,
+    amountLeftCents,
+    totalItemsCount,
+    claimedItemsCount,
+    unclaimedItemsCount,
+    status,
+    pillLabel: pillLabel(status, unclaimedItemsCount),
+    pillTone: pillTone(status),
+    subLabel: settlementSubLabel({ status, unclaimedCents, unpaidGuestCents, payerName }),
+    heroLabel: `${formatPence(amountLeftCents)} left`,
+  };
+}
+
+export function deriveConfirmItemsPhase(input: {
+  saving: boolean;
+  failed: boolean;
+  confirmed: boolean;
+  dirty: boolean;
+}): ConfirmItemsPhase {
+  if (input.saving) return 'saving';
+  if (input.confirmed && input.dirty) return 'dirty';
+  if (input.confirmed) return 'confirmed';
+  if (input.failed) return 'error';
+  return 'unconfirmed';
+}
+
+export function confirmItemsButtonLabel(phase: ConfirmItemsPhase, amountLabel: string, selectedCount = 1): string {
+  if (phase === 'saving') return 'Confirming…';
+  if (phase === 'confirmed') return `✓ My items confirmed (${amountLabel})`;
+  if (phase === 'dirty') return `Update my items (${amountLabel})`;
+  if (selectedCount <= 0) return "I didn't have anything (£0.00)";
+  return `Confirm my items (${amountLabel})`;
+}
+
+export function confirmItemsSuccessMessage(confirmedCents: number, unclaimedCents: number): string {
+  const share = formatPence(nonNegative(confirmedCents));
+  const remaining = nonNegative(unclaimedCents);
+  if (remaining > 0) {
+    return `Confirmed your ${share} share — share the link for the remaining ${formatPence(remaining)}`;
+  }
+  return `Confirmed your ${share} share`;
+}
+
+export function applyConfirmFooter(input: {
+  buttons: readonly SettlementFooterButton[];
+  phase: ConfirmItemsPhase;
+  amountLabel: string;
+  amountLeftCents: number;
+  viewerIsHost: boolean;
+  archived: boolean;
+  needsReview: boolean;
+  selectedCount: number;
+}): SettlementFooterButton[] {
+  if (input.archived || !input.viewerIsHost) return input.buttons.map((button) => ({ ...button }));
+
+  if (input.phase === 'saving') {
+    return input.buttons.map((button) => (
+      button.id === 'confirm' || button.id === 'confirm-none'
+        ? { ...button, label: confirmItemsButtonLabel('saving', input.amountLabel, input.selectedCount), role: 'primary' }
+        : { ...button }
+    ));
+  }
+
+  if (input.phase === 'confirmed') {
+    const confirmed: SettlementFooterButton = {
+      id: 'confirm',
+      label: confirmItemsButtonLabel('confirmed', input.amountLabel, input.selectedCount),
+      role: 'secondary',
+    };
+    if (input.amountLeftCents > 0 && !input.needsReview) {
+      return [
+        { id: 'share', label: 'Share Split Link', role: 'primary' },
+        confirmed,
+      ];
+    }
+    return [confirmed];
+  }
+
+  if (input.phase === 'dirty' && input.selectedCount > 0) {
+    return [
+      { id: 'confirm', label: confirmItemsButtonLabel('dirty', input.amountLabel, input.selectedCount), role: 'primary' },
+      ...input.buttons.filter((button) => button.id === 'assign').map((button) => ({ ...button })),
+    ];
+  }
+
+  return input.buttons.map((button) => (
+    button.id === 'confirm'
+      ? { ...button, label: confirmItemsButtonLabel(input.phase === 'error' ? 'error' : 'unconfirmed', input.amountLabel, input.selectedCount) }
+      : { ...button }
+  ));
+}
+
+/**
+ * Manual receipts (selection, group splits, tick columns) and scanned receipts
+ * (share-link claims) become the same `deriveReceiptSettlementState` input.
+ * `claimable_subtotal_pence` is intentionally not an input.
+ */
+export function receiptDetailSettlementInput(input: {
+  totalAmount: number;
+  grandTotalPence?: number | null;
+  payerName: string;
+  hostId: string | null;
+  payerId: string | null;
+  viewerIsHost: boolean;
+  items: readonly DetailSettlementItem[];
+  hostSelectedIds: readonly string[];
+  assigneesByItemId: Readonly<Record<string, readonly string[]>>;
+  sharedItems: readonly { id: string; claimedBy: readonly DetailSharedClaim[] }[];
+  participants: readonly DetailParticipant[];
+}): DeriveReceiptSettlementInput {
+  const payerId = input.payerId || input.hostId;
+  const selected = new Set(input.hostSelectedIds);
+  const sharedById = new Map(input.sharedItems.map((item) => [item.id, item]));
+  const shareLoaded = input.sharedItems.length > 0;
+  const items: SettlementItemInput[] = [];
+
+  for (const item of input.items) {
+    if (item.splitMode === 'complimentary') continue;
+    const quantity = Math.max(1, Math.trunc(item.quantity) || 1);
+    const totalTicks = item.totalTicks != null && item.totalTicks > 0
+      ? Math.trunc(item.totalTicks)
+      : quantity * TICKS_PER_UNIT;
+    const persisted = persistedClaims({
+      item,
+      totalTicks,
+      quantity,
+      payerId,
+      hostId: input.hostId,
+      participants: input.participants,
+      shared: shareLoaded ? sharedById.get(item.id) ?? null : null,
+      shareLoaded,
+      assignees: input.assigneesByItemId[item.id] ?? [],
+    });
+    const claims = input.viewerIsHost
+      ? claimsForHostSelection({
+        drafts: persisted,
+        selected: selected.has(item.id),
+        totalTicks,
+        quantity,
+        payerId: payerId || 'host',
+      })
+      : persisted;
+
+    items.push({
+      id: item.id,
+      lineTotalCents: nonNegative(item.lineTotalCents),
+      totalTicks,
+      claims: claims.map((claim) => ({
+        participantId: claim.participantId,
+        isHost: claim.isHost,
+        ticks: claim.ticks,
+        status: claim.paid || claim.isHost ? 'paid' : 'claimed',
+      })),
+    });
+  }
+
+  return {
+    totalCents: settlementTotalCents(input.totalAmount, input.grandTotalPence),
+    payerName: input.payerName,
+    payerId,
+    items,
+  };
+}
+
+function persistedClaims(input: {
+  item: DetailSettlementItem;
+  totalTicks: number;
+  quantity: number;
+  payerId: string | null;
+  hostId: string | null;
+  participants: readonly DetailParticipant[];
+  shared: { id: string; claimedBy: readonly DetailSharedClaim[] } | null;
+  shareLoaded: boolean;
+  assignees: readonly string[];
+}): DraftClaim[] {
+  if (input.shareLoaded && input.shared) {
+    const drafts: DraftClaim[] = [];
+    for (const person of input.shared.claimedBy) {
+      const isHost = personIsPayer(person, input.payerId, input.hostId);
+      const participantId = person.userId || person.id;
+      pushDraft(drafts, {
+        participantId,
+        isHost,
+        ticks: ticksFromTwelfths(person.claimedTwelfths, input.quantity, input.totalTicks),
+        paid: isHost || guestHasPaid(participantId, input.participants, input.payerId, input.hostId),
+      });
+    }
+    return drafts;
+  }
+
+  const assignees = uniqueIds(input.assignees);
+  if (assignees.length > 0) {
+    return splitTicks(input.totalTicks, assignees).map((part) => {
+      const isHost = part.id === input.payerId || part.id === input.hostId;
+      return {
+        participantId: part.id,
+        isHost,
+        ticks: part.ticks,
+        paid: isHost || guestHasPaid(part.id, input.participants, input.payerId, input.hostId),
+      };
+    });
+  }
+
+  const claimed = Math.max(0, Math.trunc(input.item.claimedTicks ?? 0));
+  if (claimed <= 0) return [];
+  return [{
+    participantId: input.payerId || input.hostId || 'host',
+    isHost: true,
+    ticks: Math.min(input.totalTicks, claimed),
+    paid: true,
+  }];
+}
+
+function claimsForHostSelection(input: {
+  drafts: readonly DraftClaim[];
+  selected: boolean;
+  totalTicks: number;
+  quantity: number;
+  payerId: string;
+}): DraftClaim[] {
+  const guests = input.drafts.filter((draft) => !draft.isHost);
+  if (!input.selected) return guests;
+  const hostTicks = input.drafts.filter((draft) => draft.isHost).reduce((sum, draft) => sum + draft.ticks, 0);
+  const guestTicks = guests.reduce((sum, draft) => sum + draft.ticks, 0);
+  const room = Math.max(0, input.totalTicks - guestTicks);
+  const wanted = hostTicks > 0
+    ? hostTicks
+    : (input.quantity <= 1 ? input.totalTicks : Math.min(input.totalTicks, TICKS_PER_UNIT));
+  const ticks = Math.min(room, wanted);
+  if (ticks <= 0) return guests;
+  return [...guests, { participantId: input.payerId, isHost: true, ticks, paid: true }];
+}
+
+function itemBuckets(item: SettlementItemInput, payerId: string | null): ItemBuckets {
+  const line = nonNegative(item.lineTotalCents);
+  const totalTicks = Math.max(1, Math.trunc(item.totalTicks ?? 1) || 1);
+  const claims = capTicks(normalizeClaims(item.claims ?? [], payerId), totalTicks);
+  const fullyTicked = claims.reduce((sum, claim) => sum + claim.ticks, 0) >= totalTicks;
+  const explicit = claims.length > 0 && claims.every((claim) => claim.cents != null);
+
+  let host = 0;
+  let paid = 0;
+  let unpaid = 0;
+  if (explicit) {
+    for (const claim of claims) addClaimCents(claim, claim.cents ?? 0);
+  } else {
+    const active = claims.filter((claim) => claim.ticks > 0);
+    if (active.length > 0 && line > 0) {
+      const allocated = activeClaimPence({
+        lineTotalPence: line,
+        totalTicks,
+        claims: active.map((claim, index) => ({ id: String(index), ticks: claim.ticks })),
+      });
+      allocated.claims.forEach((share, index) => {
+        const claim = active[index];
+        if (!claim) return;
+        addClaimCents(claim, share.allocatedPence);
+      });
+    }
+  }
+
+  const allocated = host + paid + unpaid;
+  if (allocated > line) {
+    let overflow = allocated - line;
+    const cut = (value: number) => {
+      const take = Math.min(value, overflow);
+      overflow -= take;
+      return value - take;
+    };
+    unpaid = cut(unpaid);
+    paid = cut(paid);
+    host = cut(host);
+  }
+
+  return {
+    fullyTicked,
+    hostCents: host,
+    paidCents: paid,
+    unpaidCents: unpaid,
+    unclaimedCents: Math.max(0, line - (host + paid + unpaid)),
+  };
+
+  function addClaimCents(claim: NormalizedClaim, cents: number) {
+    const amount = nonNegative(cents);
+    if (claim.isHost) host += amount;
+    else if (claim.paid) paid += amount;
+    else unpaid += amount;
+  }
+}
+
+type NormalizedClaim = {
+  participantId: string;
+  isHost: boolean;
+  ticks: number;
+  cents: number | null;
+  paid: boolean;
+};
+
+function normalizeClaims(claims: readonly SettlementClaimInput[], payerId: string | null): NormalizedClaim[] {
+  return claims.flatMap((claim) => {
+    const participantId = claim.participantId.trim();
+    if (!participantId) return [];
+    const ticks = Math.max(0, Math.trunc(claim.ticks ?? 0));
+    const cents = claim.cents == null ? null : nonNegative(claim.cents);
+    if (ticks <= 0 && cents == null) return [];
+    const isHost = claim.isHost === true || (payerId != null && participantId === payerId);
+    return [{
+      participantId,
+      isHost,
+      ticks,
+      cents,
+      paid: claim.status === 'paid' || claim.status === 'settled',
+    }];
+  });
+}
+
+function capTicks(claims: readonly NormalizedClaim[], totalTicks: number): NormalizedClaim[] {
+  let used = 0;
+  const capped: NormalizedClaim[] = [];
+  for (const claim of claims) {
+    const room = totalTicks - used;
+    if (room <= 0) break;
+    const ticks = Math.min(room, claim.ticks);
+    used += ticks;
+    capped.push({ ...claim, ticks });
+  }
+  return capped;
+}
+
+function settlementStatus(input: {
+  totalItemsCount: number;
+  claimedItemsCount: number;
+  unclaimedCents: number;
+  unpaidGuestCents: number;
+  amountLeftCents: number;
+}): ReceiptSettlementStatus {
+  const allSettled = input.totalItemsCount > 0
+    && input.claimedItemsCount === input.totalItemsCount
+    && input.unclaimedCents === 0
+    && input.unpaidGuestCents === 0
+    && input.amountLeftCents === 0;
+  if (allSettled) return 'all_settled';
+  if (input.unclaimedCents > 0 && input.unpaidGuestCents === 0) return 'unclaimed';
+  if (input.unclaimedCents === 0 && input.unpaidGuestCents > 0) return 'awaiting_payment';
+  if (input.unclaimedCents > 0 && input.unpaidGuestCents > 0) return 'in_progress';
+  return 'unclaimed';
+}
+
+function pillLabel(status: ReceiptSettlementStatus, unclaimedItemsCount: number): string {
+  if (status === 'all_settled') return 'All settled';
+  if (status === 'awaiting_payment') return 'Awaiting payment';
+  if (status === 'in_progress') return 'In progress';
+  if (unclaimedItemsCount === 1) return '1 item left';
+  if (unclaimedItemsCount > 1) return `${unclaimedItemsCount} items left`;
+  return 'Unclaimed';
+}
+
+function pillTone(status: ReceiptSettlementStatus): SettlementPillTone {
+  if (status === 'all_settled') return 'settled';
+  if (status === 'awaiting_payment') return 'awaiting';
+  if (status === 'in_progress') return 'progress';
+  return 'unclaimed';
+}
+
+function settlementSubLabel(input: {
+  status: ReceiptSettlementStatus;
+  unclaimedCents: number;
+  unpaidGuestCents: number;
+  payerName: string;
+}): string {
+  if (input.status === 'all_settled') return 'Everyone paid';
+  const parts: string[] = [];
+  if (input.unclaimedCents > 0) parts.push(`${formatPence(input.unclaimedCents)} unclaimed`);
+  if (input.unpaidGuestCents > 0) parts.push(`${formatPence(input.unpaidGuestCents)} owed to ${input.payerName}`);
+  if (parts.length > 0) return parts.join(' · ');
+  return 'Everyone paid';
+}
+
+function balanceToTotal(total: number, host: number, paid: number, unpaid: number) {
+  let nextHost = nonNegative(host);
+  let nextPaid = nonNegative(paid);
+  let nextUnpaid = nonNegative(unpaid);
+  let overflow = nextHost + nextPaid + nextUnpaid - total;
+  if (overflow > 0) {
+    const cut = (value: number) => {
+      const take = Math.min(value, overflow);
+      overflow -= take;
+      return value - take;
+    };
+    nextUnpaid = cut(nextUnpaid);
+    nextPaid = cut(nextPaid);
+    nextHost = cut(nextHost);
+  }
+  return {
+    host: nextHost,
+    paid: nextPaid,
+    unpaid: nextUnpaid,
+    unclaimed: Math.max(0, total - nextHost - nextPaid - nextUnpaid),
+  };
+}
+
+function allocateByWeight(total: number, weights: readonly number[]): number[] {
+  const pot = Math.trunc(total);
+  const safe = weights.map((weight) => nonNegative(weight));
+  if (pot === 0 || safe.length === 0) return safe.map(() => 0);
+  const sum = safe.reduce((left, right) => left + right, 0);
+  if (sum <= 0) return safe.map((_, index) => (index === safe.length - 1 ? pot : 0));
+  const bases = safe.map((weight) => Number((BigInt(pot) * BigInt(weight)) / BigInt(sum)));
+  let leftover = pot - bases.reduce((left, right) => left + right, 0);
+  const order = bases.map((_, index) => index).sort((left, right) => {
+    const leftFraction = Number((BigInt(pot) * BigInt(safe[left] ?? 0)) % BigInt(sum));
+    const rightFraction = Number((BigInt(pot) * BigInt(safe[right] ?? 0)) % BigInt(sum));
+    if (rightFraction !== leftFraction) return rightFraction - leftFraction;
+    return left - right;
+  });
+  for (const index of order) {
+    if (leftover <= 0) break;
+    bases[index] = (bases[index] ?? 0) + 1;
+    leftover -= 1;
+  }
+  return bases;
+}
+
+function ticksFromTwelfths(claimedTwelfths: number | null, quantity: number, totalTicks: number): number {
+  const total = Math.max(1, Math.trunc(totalTicks));
+  const qty = Math.max(1, Math.trunc(quantity) || 1);
+  if (claimedTwelfths == null) {
+    if (qty <= 1) return total;
+    return Math.min(total, TICKS_PER_UNIT);
+  }
+  const ticks = Math.trunc((Math.max(0, Math.trunc(claimedTwelfths)) * TICKS_PER_UNIT) / 12);
+  return Math.max(0, Math.min(total, ticks));
+}
+
+function personIsPayer(
+  person: { id: string; userId: string | null; isHost: boolean },
+  payerId: string | null,
+  hostId: string | null,
+): boolean {
+  if (person.isHost) return true;
+  if (payerId && (person.userId === payerId || person.id === payerId)) return true;
+  if (hostId && (person.userId === hostId || person.id === hostId)) return true;
+  return false;
+}
+
+function guestHasPaid(
+  participantId: string,
+  participants: readonly DetailParticipant[],
+  payerId: string | null,
+  hostId: string | null,
+): boolean {
+  if (!participantId || participantId === payerId || participantId === hostId) return false;
+  const match = participants.find((person) => person.id === participantId || person.userId === participantId);
+  if (!match || match.isHost) return false;
+  return match.isPaid;
+}
+
+function pushDraft(drafts: DraftClaim[], draft: DraftClaim) {
+  if (!draft.participantId || draft.ticks <= 0) return;
+  const existing = drafts.find((row) => row.participantId === draft.participantId && row.isHost === draft.isHost);
+  if (existing) {
+    existing.ticks += draft.ticks;
+    if (draft.paid) existing.paid = true;
+    return;
+  }
+  drafts.push({ ...draft });
+}
+
+function splitTicks(totalTicks: number, ids: readonly string[]): { id: string; ticks: number }[] {
+  const people = uniqueIds(ids);
+  if (people.length === 0 || totalTicks <= 0) return [];
+  const base = Math.floor(totalTicks / people.length);
+  let extra = totalTicks - base * people.length;
+  return people.flatMap((id) => {
+    const bonus = extra > 0 ? 1 : 0;
+    if (bonus === 1) extra -= 1;
+    const ticks = base + bonus;
+    return ticks > 0 ? [{ id, ticks }] : [];
+  });
+}
+
+function uniqueIds(ids: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const id of ids) {
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    result.push(id);
+  }
+  return result;
+}
+
+function nonNegative(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.trunc(value));
+}

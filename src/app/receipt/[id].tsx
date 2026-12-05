@@ -17,7 +17,7 @@ import { groupService, type GroupMemberProfile } from '@/services/GroupService';
 import { listRecentNudgedRecipients, sendSettlementNudge } from '@/services/NotificationService';
 import { getSignedReceiptImageUrl } from '@/services/ReceiptImageService';
 import { billShareService, shareBillUrl, type SharedBill, BillShareServiceError } from '@/services/BillShareService';
-import { hostConfirmMode, publicHostLabel } from '@/utils/hostAttribution';
+import { publicHostLabel } from '@/utils/hostAttribution';
 import { payoutService } from '@/services/PayoutService';
 import { receiptService } from '@/services/ReceiptService';
 import { theme } from '@/theme/theme';
@@ -31,13 +31,20 @@ import {
   formatLedgerDate,
   hostReviewWarningVisible,
   HOST_REVIEW_WARNING,
-  ledgerHeroBadge,
   summaryFromSharedBill,
   tableChipText,
   vatCaption,
   type CanonicalLedgerSummary,
 } from '@/utils/canonicalLedger';
 import { allocateUnitMinor, canSettleBill } from '@/utils/receiptLedger';
+import {
+  applyConfirmFooter,
+  confirmItemsSuccessMessage,
+  deriveConfirmItemsPhase,
+  deriveReceiptSettlementState,
+  receiptDetailSettlementInput,
+  resolvedLineTotalCents,
+} from '@/utils/receiptSettlementState';
 import { parseGBPToPence, penceToPounds } from '@/utils/manualBill';
 import { receiptDiscrepancy } from '@/utils/receiptReconciliation';
 import {
@@ -48,7 +55,6 @@ import {
   hostExistingClaimTicks,
   getReceiptFooterState,
   getReceiptStatusPill,
-  heroRemainingLabel,
   resolveReceiptConfirmShare,
   settlementDisplayPence,
   viewerClaimedTicks,
@@ -138,6 +144,8 @@ export default function ReceiptLedgerScreen() {
   const [selectedItemIds, setSelectedItemIds] = useState<Set<string>>(new Set());
   const [hostConfirmedAt, setHostConfirmedAt] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
+  const [confirmNotice, setConfirmNotice] = useState<string | null>(null);
+  const [confirmError, setConfirmError] = useState<string | null>(null);
   const [members, setMembers] = useState<GroupMemberProfile[]>([]);
   const [claims, setClaims] = useState<Record<string, string[]>>({});
   const [activeMemberId, setActiveMemberId] = useState<string | null>(null);
@@ -165,6 +173,8 @@ export default function ReceiptLedgerScreen() {
   const [sharedOverlay, setSharedOverlay] = useState<SharedBill | null>(null);
   const [hostDisplayName, setHostDisplayName] = useState('Host');
   const selectedItemRef = useRef<Set<string>>(new Set());
+  const confirmNoticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const confirmLock = useRef(false);
   const suspendSelection = useRef(false);
   const syncGate = useRef(createSyncGate());
   const shareTokenRef = useRef<string | null>(null);
@@ -181,7 +191,17 @@ export default function ReceiptLedgerScreen() {
   useEffect(() => {
     return () => {
       viewerGeneration.current += 1;
+      if (confirmNoticeTimer.current) clearTimeout(confirmNoticeTimer.current);
     };
+  }, []);
+
+  const showConfirmNotice = useCallback((message: string) => {
+    setConfirmNotice(message);
+    if (confirmNoticeTimer.current) clearTimeout(confirmNoticeTimer.current);
+    confirmNoticeTimer.current = setTimeout(() => {
+      confirmNoticeTimer.current = null;
+      setConfirmNotice(null);
+    }, 3000);
   }, []);
 
   const loadLedger = useCallback(async (id: string, isCurrent: () => boolean) => {
@@ -437,12 +457,31 @@ export default function ReceiptLedgerScreen() {
     selectedItemRef.current = next;
     suspendSelection.current = true;
     setSelectedItemIds(next);
+    setConfirmNotice(null);
+    setConfirmError(null);
   }, [receiptData]);
 
-  const confirmHostItems = useCallback(async () => {
-    if (!receiptData || confirming) return;
-    if (session?.user.id !== receiptData.receipt.host_id) return;
+  const confirmHostItems = useCallback(async (confirmedCents: number, unclaimedCents: number) => {
+    if (confirmLock.current || confirming) return;
     const viewerId = session?.user.id ?? null;
+    if (!receiptData) {
+      const message = 'This receipt is still loading.';
+      setConfirmError(message);
+      Alert.alert('Could not confirm your items', message);
+      return;
+    }
+    if (!viewerId) {
+      const message = 'Sign in again to confirm your items.';
+      setConfirmError(message);
+      Alert.alert('Could not confirm your items', message);
+      return;
+    }
+    if (viewerId !== receiptData.receipt.host_id) {
+      const message = 'Only the person who paid this bill can confirm items.';
+      setConfirmError(message);
+      Alert.alert('Could not confirm your items', message);
+      return;
+    }
     const writes = confirmClaimWrites((receiptData.items ?? []).map((item) => {
       const totalTicks = itemTotalTicks(item);
       const quantity = Math.max(1, Number(item.quantity) || 1);
@@ -465,33 +504,64 @@ export default function ReceiptLedgerScreen() {
         selected: selectedItemRef.current.has(item.id),
       };
     }));
+    if (selectedItemRef.current.size > 0 && writes.length === 0) {
+      const message = 'Choose an item before confirming.';
+      setConfirmError(message);
+      Alert.alert('Could not confirm your items', message);
+      return;
+    }
+    confirmLock.current = true;
     beginLocalMutation(syncGate.current);
+    setConfirmError(null);
+    setConfirmNotice(null);
     setConfirming(true);
     try {
       const state = await billShareService.confirmHostItems(receiptData.receipt.id, writes.map((row) => row.itemId));
-      if (!state) return;
+      if (!state) {
+        throw new BillShareServiceError('FAILED', 'Could not confirm your items.');
+      }
       const next = new Set(state.claimedItemIds);
       selectedItemRef.current = next;
       setConfirmedItemIds([...next].sort());
       suspendSelection.current = false;
       setSelectedItemIds(next);
-      setHostConfirmedAt(state.hostConfirmedAt);
+      setHostConfirmedAt(state.hostConfirmedAt ?? new Date().toISOString());
       setHostDisplayName(state.hostDisplayName);
-      const token = shareTokenRef.current;
-      if (token) {
-        const shared = await billShareService.fetchSharedBill(token);
-        if (shared) setSharedOverlay(shared);
+      try {
+        const token = shareTokenRef.current;
+        const summary = await receiptService.fetchLedgerSummary(receiptData.receipt.id, token);
+        if (summary) setRemoteSummary(summary);
+        if (token) {
+          const shared = await billShareService.fetchSharedBill(token);
+          if (shared) setSharedOverlay(shared);
+        }
+      } catch {
+        logger.error('receipt', { code: 'LEDGER_REFRESH_FAILED' });
       }
-      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      try {
+        await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      } catch {
+        // Simulators and devices without a haptic engine.
+      }
+      showConfirmNotice(confirmItemsSuccessMessage(confirmedCents, unclaimedCents));
     } catch (error) {
+      const message = error instanceof BillShareServiceError
+        ? error.message
+        : mapErrorToUserMessage(error, 'Could not confirm your items.');
       logger.error('receipt', { code: 'HOST_CONFIRM_FAILED' });
-      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
-      Alert.alert('Could not confirm your items', error instanceof BillShareServiceError ? error.message : 'Try again.');
+      setConfirmError(message);
+      try {
+        await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+      } catch {
+        // Simulators and devices without a haptic engine.
+      }
+      Alert.alert('Could not confirm your items', message);
     } finally {
+      confirmLock.current = false;
       finishLocalMutation(syncGate.current);
       setConfirming(false);
     }
-  }, [confirming, receiptData, session?.user.id, sharedOverlay]);
+  }, [confirming, receiptData, session?.user.id, sharedOverlay, showConfirmNotice]);
 
   const closeViewer = useCallback(() => {
     viewerGeneration.current += 1;
@@ -685,15 +755,57 @@ export default function ReceiptLedgerScreen() {
   const viewerIsHost = session?.user.id === receipt.host_id;
   const hostPreviewIds = viewerIsHost ? [...selectedItemIds] : [];
   const hostParticipantId = sharedOverlay?.participants.find((person) => person.isHost)?.id ?? receipt.host_id;
-  const confirmedSelection = isGroup
-    ? (sharedOverlay?.items ?? []).filter((item) => item.claimedBy.some((person) => person.isHost)).map((item) => item.id).sort().join(',')
-    : confirmedItemIds.join(',');
+  const hostHasConfirmed = Boolean(hostConfirmedAt ?? sharedOverlay?.bill.hostConfirmedAt);
+  const overlayHostKey = (sharedOverlay?.items ?? [])
+    .filter((item) => item.claimedBy.some((person) => person.isHost))
+    .map((item) => item.id)
+    .sort()
+    .join(',');
+  const confirmedSelection = hostHasConfirmed || !isGroup
+    ? [...confirmedItemIds].sort().join(',')
+    : overlayHostKey;
   const previewSelection = [...hostPreviewIds].sort().join(',');
-  const hostMode = hostConfirmMode({
-    confirmed: Boolean(hostConfirmedAt ?? sharedOverlay?.bill.hostConfirmedAt),
-    selectedCount: hostPreviewIds.length,
-    dirty: previewSelection !== confirmedSelection,
+  const selectionDirty = previewSelection !== confirmedSelection;
+  const confirmPhase = deriveConfirmItemsPhase({
+    saving: confirming,
+    failed: confirmError != null,
+    confirmed: hostHasConfirmed,
+    dirty: selectionDirty,
   });
+  const payerName = publicHostLabel(hostDisplayName);
+  const settlement = deriveReceiptSettlementState(receiptDetailSettlementInput({
+    totalAmount: Number(receipt.total_amount || 0),
+    grandTotalPence: receipt.grand_total_pence,
+    payerName,
+    hostId: receipt.host_id,
+    payerId: receipt.paid_by ?? receipt.host_id,
+    viewerIsHost,
+    items: items.map((item) => ({
+      id: item.id,
+      lineTotalCents: resolvedLineTotalCents(item.line_total_pence, Number(item.price) || 0, Number(item.quantity) || 1),
+      quantity: Number(item.quantity) || 1,
+      totalTicks: item.total_ticks ?? null,
+      claimedTicks: item.claimed_ticks ?? null,
+      splitMode: item.split_mode ?? null,
+    })),
+    hostSelectedIds: hostPreviewIds,
+    assigneesByItemId: claims,
+    sharedItems: (sharedOverlay?.items ?? []).map((item) => ({
+      id: item.id,
+      claimedBy: item.claimedBy.map((person) => ({
+        id: person.id,
+        userId: person.userId,
+        isHost: person.isHost,
+        claimedTwelfths: person.claimedTwelfths,
+      })),
+    })),
+    participants: liveParticipants.map((person) => ({
+      id: person.id,
+      userId: person.userId,
+      isHost: person.isHost,
+      isPaid: person.isPaid,
+    })),
+  }));
   const archived = Boolean(receipt.settled_at) || receipt.status === 'settled';
   const variancePence = receipt.variance_pence ?? 0;
   const reconciliationStatus = receipt.reconciliation_status ?? null;
@@ -747,10 +859,11 @@ export default function ReceiptLedgerScreen() {
     });
   const summary = remoteSummary ?? localSummary;
   const headerSettled = archived;
+  const billSettled = archived || settlement.status === 'all_settled';
   const needsReview = hostReviewWarningVisible({
     variancePence,
     reconciliationStatus,
-    settled: archived || summary.isFullySettled,
+    settled: billSettled,
   });
   const dateLabel = formatLedgerDate(receipt.scanned_on) ?? formatLedgerDate(receipt.created_at);
   const showCheckDate = checkDateVisible({
@@ -758,26 +871,17 @@ export default function ReceiptLedgerScreen() {
     createdAt: receipt.created_at,
     variancePence,
     reconciliationStatus,
-    settled: archived || summary.isFullySettled,
+    settled: billSettled,
   });
-  const heroBadge = ledgerHeroBadge(summary);
+  const reviewPill = getReceiptStatusPill({
+    settled: false,
+    variancePence,
+    reconciliationStatus,
+    remainingPence: settlement.amountLeftCents,
+  });
   const statusPill = needsReview
-    ? getReceiptStatusPill({
-      settled: false,
-      variancePence,
-      reconciliationStatus,
-      remainingPence: summary.unclaimedTotalPence,
-    })
-    : heroBadge.tone === 'settled'
-      ? { tone: 'settled' as const, label: 'All settled' }
-      : heroBadge.tone === 'claimed'
-        ? { tone: 'neutral' as const, label: 'All claimed' }
-        : getReceiptStatusPill({
-          settled: false,
-          variancePence: 0,
-          reconciliationStatus,
-          remainingPence: summary.unclaimedTotalPence,
-        });
+    ? reviewPill
+    : { tone: settlement.pillTone, label: settlement.pillLabel };
   const serviceSplitMode = receipt.service_split_mode === 'equal' ? 'equal' : 'proportional';
   const viewerId = session?.user.id ?? null;
   const confirmShare = resolveReceiptConfirmShare({
@@ -794,8 +898,8 @@ export default function ReceiptLedgerScreen() {
     items: items.map((item) => {
       const totalTicks = itemTotalTicks(item);
       const shared = sharedOverlay?.items.find((row) => row.id === item.id);
-      return {
-        lineTotalPence: item.line_total_pence ?? lineMinor(item),
+        return {
+        lineTotalPence: resolvedLineTotalCents(item.line_total_pence, Number(item.price) || 0, Number(item.quantity) || 1),
         totalTicks,
         claimedTicks: viewerClaimedTicks({
           quantity: Math.max(1, Number(item.quantity) || 1),
@@ -817,14 +921,24 @@ export default function ReceiptLedgerScreen() {
   const footerState = getReceiptFooterState({
     settled: headerSettled,
     selectedCount: hostPreviewIds.length,
-    hasUnconfirmedChanges: viewerIsHost && (hostMode === 'confirm' || hostMode === 'update'),
+    hasUnconfirmedChanges: viewerIsHost && confirmPhase !== 'confirmed' && (hostPreviewIds.length > 0 || confirmPhase === 'saving'),
     shareLinkShared: shareEnabled,
     confirmAmountLabel: formatPence(confirmShare.totalPence),
     adjustmentPreview: confirmShare.subtitle,
     viewerIsHost,
     needsReview,
   });
-  const showHeroShare = !needsReview && !headerSettled && !footerState.buttons.some((button) => button.id === 'share');
+  const footerButtons = applyConfirmFooter({
+    buttons: footerState.buttons,
+    phase: confirmPhase,
+    amountLabel: formatPence(confirmShare.totalPence),
+    amountLeftCents: settlement.amountLeftCents,
+    viewerIsHost,
+    archived: headerSettled,
+    needsReview,
+    selectedCount: hostPreviewIds.length,
+  });
+  const showHeroShare = !needsReview && !headerSettled && !footerButtons.some((button) => button.id === 'share');
   const tableHeadcount = typeof receipt.table_headcount === 'number' && receipt.table_headcount >= 1 ? receipt.table_headcount : 0;
   const tableLabel = tableChipText({
     serviceSplitMode,
@@ -840,10 +954,9 @@ export default function ReceiptLedgerScreen() {
     tipPence: toMinorUnits(Number(receipt.tip_amount || 0)),
     totalPence: receiptTotalMinor,
   });
-  const payerName = publicHostLabel(hostDisplayName);
-  const claimedProgress = summary.claimableItemsCount === 0
+  const claimedProgress = settlement.totalItemsCount === 0
     ? 0
-    : Math.round((summary.fullyClaimedItemsCount / summary.claimableItemsCount) * 100);
+    : Math.round((settlement.claimedItemsCount / settlement.totalItemsCount) * 100);
   const vatLine = vatCaption(summary.vatPence, summary.grandTotalPence);
 
   async function refreshSubtotal(nextItems: Item[]) {
@@ -1040,10 +1153,10 @@ export default function ReceiptLedgerScreen() {
         )}
       >
         <View style={styles.heroCard}>
-          <Text style={styles.heroMeta}>{`Total ${formatPence(receiptTotalMinor)} · Paid by ${payerName}`}</Text>
+          <Text style={styles.heroMeta}>{`Total ${formatPence(settlement.totalCents)} · Paid by ${payerName}`}</Text>
           {tableLabel ? <Text style={styles.tableChip}>{tableLabel}</Text> : null}
           <View style={styles.heroFigureRow}>
-            <Text style={styles.heroFigure}>{heroRemainingLabel(summary.isFullySettled ? 0 : summary.unclaimedTotalPence)}</Text>
+            <Text style={styles.heroFigure}>{settlement.heroLabel}</Text>
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={statusPill.label}
@@ -1053,13 +1166,25 @@ export default function ReceiptLedgerScreen() {
               }}
               style={[
                 styles.statusPill,
-                statusPill.tone === 'warning' ? styles.statusPillWarning : statusPill.tone === 'settled' ? styles.statusPillSettled : styles.statusPillNeutral,
+                statusPill.tone === 'settled'
+                  ? styles.statusPillSettled
+                  : statusPill.tone === 'warning' || statusPill.tone === 'unclaimed'
+                    ? styles.statusPillUnclaimed
+                    : statusPill.tone === 'awaiting'
+                      ? styles.statusPillAwaiting
+                      : styles.statusPillNeutral,
               ]}
             >
               <Text
                 style={[
                   styles.statusPillText,
-                  statusPill.tone === 'warning' ? styles.statusPillTextWarning : statusPill.tone === 'settled' ? styles.statusPillTextSettled : styles.statusPillTextNeutral,
+                  statusPill.tone === 'settled'
+                    ? styles.statusPillTextSettled
+                    : statusPill.tone === 'warning' || statusPill.tone === 'unclaimed'
+                      ? styles.statusPillTextWarning
+                      : statusPill.tone === 'awaiting'
+                        ? styles.statusPillTextAwaiting
+                        : styles.statusPillTextNeutral,
                 ]}
               >
                 {statusPill.label}
@@ -1067,11 +1192,11 @@ export default function ReceiptLedgerScreen() {
             </Pressable>
           </View>
           <View style={styles.progressTrackWide}>
-            <View style={[styles.progressFillWide, { width: `${headerSettled ? 100 : claimedProgress}%` }]} />
+            <View style={[styles.progressFillWide, { width: `${claimedProgress}%` }]} />
           </View>
           <View style={styles.progressMetaRow}>
-            <Text style={styles.progressMeta}>{`${summary.fullyClaimedItemsCount} of ${summary.claimableItemsCount} items claimed`}</Text>
-            <Text style={styles.progressMeta}>{`${formatPence(summary.owedToHostPence)} owed to ${payerName}`}</Text>
+            <Text style={styles.progressMeta}>{`${settlement.claimedItemsCount} of ${settlement.totalItemsCount} items claimed`}</Text>
+            <Text style={[styles.progressMeta, styles.progressMetaEnd]}>{settlement.subLabel}</Text>
           </View>
           {showHeroShare ? (
             <Pressable accessibilityRole="button" accessibilityLabel="Share split link" disabled={sharing} onPress={() => { void shareSplit(); }} style={styles.heroShare}>
@@ -1272,34 +1397,53 @@ export default function ReceiptLedgerScreen() {
         onLayout={(event) => setFooterHeight(event.nativeEvent.layout.height)}
         style={[styles.bottomBar, { paddingBottom: Math.max(insets.bottom, 12) }]}
       >
+        {confirmNotice ? (
+          <View accessibilityLiveRegion="polite" style={styles.confirmToast}>
+            <Text style={styles.confirmToastText}>{confirmNotice}</Text>
+          </View>
+        ) : null}
+        {confirmError ? (
+          <View accessibilityLiveRegion="assertive" style={styles.confirmErrorBanner}>
+            <Text style={styles.confirmErrorText}>{confirmError}</Text>
+          </View>
+        ) : null}
         {footerState.adjustmentPreview ? <Text style={styles.adjustmentPreview}>{footerState.adjustmentPreview}</Text> : null}
-        {footerState.buttons.map((button) => (
-          <GlossyButton
-            key={button.id}
-            variant={button.role === 'primary' ? 'iris' : 'glass'}
-            label={button.label}
-            accessibilityLabel={button.label}
-            loading={(button.id === 'confirm' || button.id === 'confirm-none') ? confirming : button.id === 'share' ? sharing : false}
-            disabled={button.id === 'assign' && items.length === 0}
-            onPress={() => {
-              if (button.id === 'confirm' || button.id === 'confirm-none') {
-                void confirmHostItems();
-                return;
-              }
-              if (button.id === 'share') {
-                void shareSplit();
-                return;
-              }
-              if (button.id === 'assign') {
-                if (!receiptId || items.length === 0) return;
-                router.push({ pathname: '/split', params: { id: receiptId } });
-                return;
-              }
-              goBack();
-            }}
-            style={styles.cta}
-          />
-        ))}
+        {footerButtons.map((button) => {
+          const savingButton = confirmPhase === 'saving' && (button.id === 'confirm' || button.id === 'confirm-none');
+          return (
+            <GlossyButton
+              key={button.id}
+              variant={button.role === 'primary' ? 'iris' : 'glass'}
+              label={button.label}
+              accessibilityLabel={button.label}
+              loading={savingButton || (button.id === 'share' && sharing)}
+              showLabelWhileLoading={savingButton}
+              labelColor={button.id === 'confirm' && confirmPhase === 'confirmed' ? theme.colors.positive : undefined}
+              disabled={button.id === 'assign' && items.length === 0}
+              onPress={() => {
+                if (button.id === 'confirm' || button.id === 'confirm-none') {
+                  if (confirmPhase === 'confirmed') {
+                    showConfirmNotice(confirmItemsSuccessMessage(confirmShare.totalPence, settlement.unclaimedCents));
+                    return;
+                  }
+                  void confirmHostItems(confirmShare.totalPence, settlement.unclaimedCents);
+                  return;
+                }
+                if (button.id === 'share') {
+                  void shareSplit();
+                  return;
+                }
+                if (button.id === 'assign') {
+                  if (!receiptId || items.length === 0) return;
+                  router.push({ pathname: '/split', params: { id: receiptId } });
+                  return;
+                }
+                goBack();
+              }}
+              style={styles.cta}
+            />
+          );
+        })}
       </View>
       <Modal visible={settingsOpen} animationType="slide" transparent statusBarTranslucent onRequestClose={() => setSettingsOpen(false)}>
         <View style={styles.sheetScrim}>
@@ -1853,11 +1997,33 @@ const styles = StyleSheet.create({
   statusPill: { maxWidth: 150, paddingHorizontal: 10, paddingVertical: 8, borderRadius: 999 },
   statusPillNeutral: { backgroundColor: theme.colors.accentSubtle },
   statusPillWarning: { backgroundColor: theme.colors.warningSubtle },
+  statusPillUnclaimed: { backgroundColor: theme.colors.warningSubtle },
+  statusPillAwaiting: { backgroundColor: theme.colors.accentSubtle },
   statusPillSettled: { backgroundColor: theme.colors.positiveSubtle },
   statusPillText: { fontSize: 12, fontWeight: '700', textAlign: 'center' },
   statusPillTextNeutral: { color: theme.colors.accent },
   statusPillTextWarning: { color: theme.colors.warning },
+  statusPillTextAwaiting: { color: theme.colors.warning },
   statusPillTextSettled: { color: theme.colors.positive },
+  progressMetaEnd: { textAlign: 'right' },
+  confirmToast: {
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    backgroundColor: theme.colors.positiveSubtle,
+    borderWidth: 1,
+    borderColor: 'rgba(46, 229, 157, 0.45)',
+  },
+  confirmToastText: { color: theme.colors.positive, fontSize: 13, lineHeight: 18, fontWeight: '700' },
+  confirmErrorBanner: {
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    backgroundColor: theme.colors.dangerSubtle,
+    borderWidth: 1,
+    borderColor: theme.colors.dangerBorder,
+  },
+  confirmErrorText: { color: theme.colors.danger, fontSize: 13, lineHeight: 18, fontWeight: '600' },
   progressTrackWide: { height: 5, borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.08)', overflow: 'hidden' },
   progressFillWide: { height: 5, borderRadius: 999, backgroundColor: theme.colors.accent },
   progressMetaRow: { flexDirection: 'row', justifyContent: 'space-between', gap: 12 },
