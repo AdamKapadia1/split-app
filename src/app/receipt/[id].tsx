@@ -39,6 +39,7 @@ import {
 import { allocateUnitMinor, canSettleBill } from '@/utils/receiptLedger';
 import {
   applyConfirmFooter,
+  cappedStoredTicks,
   confirmItemsSuccessMessage,
   buildHostSelectionFingerprint,
   confirmPhaseFromFingerprint,
@@ -895,20 +896,24 @@ export default function ReceiptLedgerScreen() {
         return {
         lineTotalPence: resolvedLineTotalCents(item.line_total_pence, Number(item.price) || 0, Number(item.quantity) || 1),
         totalTicks,
-        claimedTicks: viewerClaimedTicks({
-          quantity: Math.max(1, Number(item.quantity) || 1),
+        claimedTicks: cappedStoredTicks(
+          item.claimed_ticks,
+          viewerClaimedTicks({
+            quantity: Math.max(1, Number(item.quantity) || 1),
+            totalTicks,
+            itemClaimedTicks: item.claimed_ticks ?? 0,
+            viewerId,
+            viewerIsHost,
+            claimantIds: claims[item.id] ?? [],
+            sharedClaims: (shared?.claimedBy ?? []).map((person) => ({
+              userId: person.userId,
+              isHost: person.isHost,
+              claimedTwelfths: person.claimedTwelfths,
+            })),
+            selected: viewerIsHost && selectedItemIds.has(item.id),
+          }),
           totalTicks,
-          itemClaimedTicks: item.claimed_ticks ?? 0,
-          viewerId,
-          viewerIsHost,
-          claimantIds: claims[item.id] ?? [],
-          sharedClaims: (shared?.claimedBy ?? []).map((person) => ({
-            userId: person.userId,
-            isHost: person.isHost,
-            claimedTwelfths: person.claimedTwelfths,
-          })),
-          selected: viewerIsHost && selectedItemIds.has(item.id),
-        }),
+        ),
       };
     }),
   });
@@ -1607,11 +1612,16 @@ function toAssignee(member: GroupMemberProfile): Assignee {
 
 function hostSelectionSlices(receiptItems: readonly Item[], selected: ReadonlySet<string> | readonly string[]) {
   const ids = selected instanceof Set ? selected : new Set(selected);
-  return receiptItems.filter((item) => ids.has(item.id)).map((item) => ({
-    itemId: item.id,
-    ticks: itemTotalTicks(item),
-    pence: resolvedLineTotalCents(item.line_total_pence, Number(item.price) || 0, Number(item.quantity) || 1),
-  }));
+  return receiptItems.filter((item) => ids.has(item.id)).map((item) => {
+    const totalTicks = itemTotalTicks(item);
+    const linePence = resolvedLineTotalCents(item.line_total_pence, Number(item.price) || 0, Number(item.quantity) || 1);
+    const ticks = cappedStoredTicks(item.claimed_ticks, totalTicks, totalTicks);
+    return {
+      itemId: item.id,
+      ticks,
+      pence: claimedSlicePence(linePence, totalTicks, ticks),
+    };
+  });
 }
 
 function lineMinor(item: Item) {

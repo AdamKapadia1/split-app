@@ -1,5 +1,6 @@
 import { formatPence } from '@/utils/money';
 import type { ServiceAssignment } from '@/utils/receiptLedger';
+import { deriveReceiptSettlementState, settlementTotalCents, type SettlementClaimInput } from '@/utils/receiptSettlementState';
 import { allocateLargestRemainder } from '@/utils/sharedSplitMath';
 import { tableServiceShares, type TableSeat } from '@/utils/tableService';
 
@@ -220,6 +221,61 @@ export function assignItemsBalanceCopy(unassignedMinor: number): {
 /** Full-bill settlement is allowed only from the settle action at a zero unassigned balance. */
 export function footerCanSettle(cta: SplitFooterCta, unassignedMinor: number): boolean {
   return cta.action === 'settle' && cta.enabled && Math.round(unassignedMinor) === 0;
+}
+
+export type AssignItemsFooterItem = {
+  lineTotalCents: number;
+  totalTicks?: number;
+  complimentary?: boolean;
+  claims?: readonly SettlementClaimInput[];
+};
+
+/**
+ * Bill total and unassigned for Assign Items.
+ * A positive grand total or `total_amount` is the bill. When those headers are
+ * 0 and the lines sum to more than 0, `deriveReceiptSettlementState` supplies
+ * the same integer-pence total. A 0 `claimable_subtotal_pence` is not a bill
+ * and must not zero the remainder.
+ */
+export function assignItemsFooterPence(input: {
+  totalAmount: number;
+  grandTotalPence?: number | null;
+  claimableSubtotalPence?: number | null;
+  serviceChargePence?: number | null;
+  taxPence?: number | null;
+  tipPence?: number | null;
+  discountPence?: number | null;
+  payerId?: string | null;
+  serverUnclaimedPence?: number | null;
+  localUnassignedPence: number;
+  items: readonly AssignItemsFooterItem[];
+}): { billTotalPence: number; unassignedPence: number } {
+  const settlement = deriveReceiptSettlementState({
+    totalCents: settlementTotalCents(input.totalAmount, input.grandTotalPence),
+    claimableSubtotalPence: input.claimableSubtotalPence,
+    serviceChargePence: input.serviceChargePence,
+    taxPence: input.taxPence,
+    tipPence: input.tipPence,
+    discountPence: input.discountPence,
+    payerId: input.payerId,
+    items: input.items.map((item) => ({
+      lineTotalCents: item.lineTotalCents,
+      totalTicks: item.totalTicks,
+      complimentary: item.complimentary,
+      claims: item.claims,
+    })),
+  });
+  const lineItemsPence = input.items.reduce((sum, item) => (
+    item.complimentary ? sum : sum + Math.max(0, Math.trunc(item.lineTotalCents))
+  ), 0);
+  const claimable = Math.max(0, Math.trunc(input.claimableSubtotalPence ?? 0));
+  const unassignedPence = claimable <= 0 && lineItemsPence > 0
+    ? settlement.unclaimedPence
+    : canonicalUnassignedPence(input.serverUnclaimedPence, input.localUnassignedPence);
+  return {
+    billTotalPence: settlement.totalPence,
+    unassignedPence,
+  };
 }
 
 function markPaidLabel(person: { name: string; isYou: boolean }): string {

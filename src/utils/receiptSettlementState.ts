@@ -948,7 +948,7 @@ export function receiptDetailSettlementInput(input: {
       shareLoaded,
       assignees: input.assigneesByItemId[item.id] ?? [],
     });
-    const claims = input.viewerIsHost
+    const selectedClaims = input.viewerIsHost
       ? claimsForHostSelection({
         drafts: persisted,
         selected: selected.has(item.id),
@@ -957,6 +957,8 @@ export function receiptDetailSettlementInput(input: {
         payerId: payerId || 'host',
       })
       : persisted;
+    // A saved 1/2, 1/3, or 1/4 must survive a null twelfth and a selected row.
+    const claims = fitDraftsToStoredTicks(selectedClaims, item.claimedTicks, totalTicks);
 
     items.push({
       id: item.id,
@@ -990,7 +992,7 @@ function persistedClaims(input: {
   shareLoaded: boolean;
   assignees: readonly string[];
 }): DraftClaim[] {
-  if (input.shareLoaded && input.shared) {
+  if (input.shareLoaded && input.shared && input.shared.claimedBy.length > 0) {
     const drafts: DraftClaim[] = [];
     for (const person of input.shared.claimedBy) {
       const isHost = personIsPayer(person, input.payerId, input.hostId);
@@ -1006,8 +1008,13 @@ function persistedClaims(input: {
   }
 
   const assignees = uniqueIds(input.assignees);
-  if (assignees.length > 0) {
-    return splitTicks(input.totalTicks, assignees).map((part) => {
+  // `claimed_ticks === 0` is unclaimed. Item ids must not invent a 100% hold.
+  // A partial tick count is the whole budget, not a hint to split the full line.
+  if (assignees.length > 0 && storedClaimTicks(input.item.claimedTicks) !== 0) {
+    const stored = storedClaimTicks(input.item.claimedTicks);
+    const budget = stored == null ? input.totalTicks : Math.min(input.totalTicks, stored);
+    if (budget <= 0) return [];
+    return splitTicks(budget, assignees).map((part) => {
       const isHost = part.id === input.payerId || part.id === input.hostId;
       return {
         participantId: part.id,
@@ -1026,6 +1033,51 @@ function persistedClaims(input: {
     ticks: Math.min(input.totalTicks, claimed),
     paid: true,
   }];
+}
+
+/**
+ * A positive partial `claimed_ticks` is the hold that was saved.
+ * Null twelfths and a selected row otherwise mean one whole unit.
+ * A full hold (`claimed_ticks` at the line capacity) stays a 100% claim.
+ */
+export function cappedStoredTicks(
+  storedTicks: number | null | undefined,
+  expandedTicks: number,
+  totalTicks: number,
+): number {
+  const total = Math.max(1, Math.trunc(totalTicks) || 1);
+  const expanded = Math.max(0, Math.min(total, Math.trunc(expandedTicks) || 0));
+  const stored = storedClaimTicks(storedTicks);
+  if (stored != null && stored > 0 && stored < total && expanded > stored) return stored;
+  return expanded;
+}
+
+function storedClaimTicks(storedTicks: number | null | undefined): number | null {
+  if (storedTicks == null) return null;
+  const stored = Math.trunc(storedTicks);
+  if (!Number.isFinite(stored)) return null;
+  return Math.max(0, stored);
+}
+
+/** Shrink an expanded draft so it cannot exceed a saved partial hold. */
+function fitDraftsToStoredTicks(
+  drafts: readonly DraftClaim[],
+  storedTicks: number | null | undefined,
+  totalTicks: number,
+): DraftClaim[] {
+  const stored = storedClaimTicks(storedTicks);
+  if (stored == null || stored <= 0 || stored >= totalTicks) return drafts.map((draft) => ({ ...draft }));
+  const used = drafts.reduce((sum, draft) => sum + draft.ticks, 0);
+  if (used <= stored) return drafts.map((draft) => ({ ...draft }));
+  if (drafts.length === 1) return [{ ...drafts[0], ticks: stored }];
+  let over = used - stored;
+  const next = drafts.map((draft) => ({ ...draft }));
+  for (let index = next.length - 1; index >= 0 && over > 0; index -= 1) {
+    const cut = Math.min(next[index].ticks, over);
+    next[index].ticks -= cut;
+    over -= cut;
+  }
+  return next.filter((draft) => draft.ticks > 0);
 }
 
 function claimsForHostSelection(input: {

@@ -20,7 +20,8 @@ import { formatPence, toMinorUnits } from '@/utils/money';
 import { canSettleBill, type ServiceAssignment } from '@/utils/receiptLedger';
 import { canPersistReceiptSplits, groupSplitSaveRows, sharesFromCanonicalLedger } from '@/utils/receiptSplitSave';
 import { participantShareLabel } from '@/utils/receiptViewModel';
-import { assignItemsBalanceCopy, canonicalUnassignedPence, footerCanSettle, participantSharePaid, splitFooterCta, splitParticipantTotals } from '@/utils/splitFooter';
+import { resolvedLineTotalCents } from '@/utils/receiptSettlementState';
+import { assignItemsBalanceCopy, assignItemsFooterPence, canonicalUnassignedPence, footerCanSettle, participantSharePaid, splitFooterCta, splitParticipantTotals } from '@/utils/splitFooter';
 import { itemLinePence, itemSplitMode, itemTotalTicks, remainingCapacityLabel, unitStepperLabel } from '@/utils/splitAssignment';
 import { claimGuestsFromClaims, mergeSplitRoster, serviceSeatFor, type ShareSeat, type SplitPerson } from '@/utils/splitRoster';
 import { equalServiceEachLabel, equalSplitWayCount, initialServiceSelection, tablePartySizeOnSelect } from '@/utils/tableService';
@@ -51,17 +52,17 @@ function firstParam(value: string | string[] | undefined) {
   return Array.isArray(value) ? value[0] : value;
 }
 
-function claimKey(claim: BillItemClaim): string {
-  if (claim.guest_session_id) return `guest:${claim.guest_session_id}`;
-  return claim.claimant_user_id ?? claim.id;
-}
-
 function moneyLabel(amount: number, currency: string) {
   try {
     return new Intl.NumberFormat('en-GB', { style: 'currency', currency }).format(amount);
   } catch {
     return formatPence(toMinorUnits(amount));
   }
+}
+
+function claimKey(claim: BillItemClaim): string {
+  if (claim.guest_session_id) return `guest:${claim.guest_session_id}`;
+  return claim.claimant_user_id ?? claim.id;
 }
 
 export default function SplitScreen() {
@@ -232,7 +233,38 @@ export default function SplitScreen() {
     });
   }, [claims, displayedParty, items, people, receipt, serviceClaimKey, serviceMode, serviceSeats]);
   const settled = Boolean(receipt?.settled_at) || receipt?.status === 'settled';
-  const unassignedMinor = canonicalUnassignedPence(serverSummary?.unclaimedTotalPence, ledger.unassignedMinor);
+  const assignMirror = useMemo(() => {
+    const payerId = paidById ?? me?.userId ?? null;
+    return assignItemsFooterPence({
+      totalAmount: Number(receipt?.total_amount || 0),
+      grandTotalPence: receipt?.grand_total_pence,
+      claimableSubtotalPence: receipt?.claimable_subtotal_pence,
+      serviceChargePence: receipt ? (receipt.service_charge_pence ?? toMinorUnits(Number(receipt.service_charge || 0))) : 0,
+      taxPence: receipt ? toMinorUnits(Number(receipt.tax_amount || 0)) : 0,
+      tipPence: receipt ? toMinorUnits(Number(receipt.tip_amount || 0)) : 0,
+      discountPence: receipt?.discount_pence ?? 0,
+      payerId,
+      serverUnclaimedPence: canonicalUnassignedPence(serverSummary?.unclaimedTotalPence, ledger.unassignedMinor),
+      localUnassignedPence: ledger.unassignedMinor,
+      items: items.map((item) => ({
+        lineTotalCents: resolvedLineTotalCents(item.line_total_pence, Number(item.price) || 0, Number(item.quantity) || 1),
+        totalTicks: itemTotalTicks(item),
+        complimentary: itemSplitMode(item) === 'complimentary',
+        claims: claims.flatMap((claim) => {
+          if (claim.bill_item_id !== item.id) return [];
+          const isHost = Boolean(payerId) && (claim.claimant_user_id === payerId || claimKey(claim) === payerId);
+          const status: 'paid' | 'claimed' = claim.status === 'paid' || isHost ? 'paid' : 'claimed';
+          return [{
+            participantId: claimKey(claim),
+            isHost,
+            ticks: claim.claimed_ticks,
+            status,
+          }];
+        }),
+      })),
+    });
+  }, [claims, items, ledger.unassignedMinor, me?.userId, paidById, receipt, serverSummary?.unclaimedTotalPence]);
+  const unassignedMinor = assignMirror.unassignedPence;
   const balanceCopy = assignItemsBalanceCopy(unassignedMinor);
   const cta = useMemo(() => splitFooterCta({
     unassignedMinor,
@@ -422,7 +454,7 @@ export default function SplitScreen() {
   }
 
   const bill = receipt;
-  const printedMinor = bill.grand_total_pence ?? toMinorUnits(Number(bill.total_amount || 0));
+  const printedMinor = assignMirror.billTotalPence;
 
   function saveService(next: ServiceAssignment, party: number | null, claimKey: string | null) {
     const equalSplit = next === 'table' || next === 'equal';
@@ -467,7 +499,7 @@ export default function SplitScreen() {
   const selectedItemsMinor = summaryAmount(serverSummary, selected, 'items') ?? selectedShare?.itemsMinor ?? 0;
   const selectedServiceMinor = summaryAmount(serverSummary, selected, 'service') ?? selectedShare?.serviceMinor ?? 0;
   const selectedTotal = summaryAmount(serverSummary, selected, 'total') ?? selectedShare?.totalMinor ?? 0;
-  const totalLabel = moneyLabel(Number(receipt.total_amount || 0), receipt.currency_code || 'GBP');
+  const totalLabel = moneyLabel(assignMirror.billTotalPence / 100, receipt.currency_code || 'GBP');
   const assignBalance = cta.action === 'assign';
   const bannerText = assignBalance ? balanceCopy.banner : cta.hint;
   const ctaLabel = assignBalance ? balanceCopy.ctaLabel : cta.label;

@@ -1,6 +1,9 @@
+import { TICKS_PER_UNIT } from '../ledgerMath';
+import { assignItemsFooterPence } from '../splitFooter';
 import {
   applyConfirmFooter,
   buildHostSelectionFingerprint,
+  cappedStoredTicks,
   confirmItemsButtonLabel,
   confirmItemsSuccessMessage,
   confirmPhaseFromFingerprint,
@@ -992,6 +995,133 @@ it('settles only a fully claimed paid bill and drops it from open home splits', 
   assertTrue(groupDetail.includes('settlementByReceiptId'), 'group detail does not consume hydrated settlement');
   assertTrue(!groupDetail.includes('settlementFromStoredReceipt'), 'group detail maps settlement on its own');
   assertTrue(!groupDetail.includes("receipt.status === 'settled'"), 'group detail still treats status settled as paid');
+});
+
+it('keeps a 1/2 claim on £6.35 chips when claimable_subtotal_pence is 0', () => {
+  const half = TICKS_PER_UNIT / 2;
+  const detailInput = {
+    totalAmount: 0,
+    grandTotalPence: 0,
+    payerName: 'Adam',
+    hostId: 'adam',
+    payerId: 'adam',
+    viewerIsHost: true,
+    items: [{
+      id: 'chips',
+      lineTotalCents: 635,
+      quantity: 1,
+      totalTicks: TICKS_PER_UNIT,
+      claimedTicks: half,
+      splitMode: 'single' as const,
+    }],
+    hostSelectedIds: ['chips'],
+    assigneesByItemId: { chips: ['adam'] },
+    sharedItems: [{
+      id: 'chips',
+      claimedBy: [{ id: 'seat', userId: 'adam', isHost: true, claimedTwelfths: null }],
+    }],
+    participants: [],
+  };
+  const detail = deriveReceiptSettlementState(receiptDetailSettlementInput(detailInput));
+  assertEqual({
+    billTotalPence: detail.totalPence,
+    yourSharePence: detail.hostClaimedCents,
+    unassignedPence: detail.unclaimedPence,
+    isSettled: detail.isSettled,
+    amountLeftPence: detail.amountLeftPence,
+  }, {
+    billTotalPence: 635,
+    yourSharePence: 317,
+    unassignedPence: 318,
+    isSettled: false,
+    amountLeftPence: 318,
+  });
+  assertEqual(detail.heroLabel, '£3.18 left');
+  assertTrue(detail.pillLabel !== 'All settled', 'half a line is not settled');
+  assertEqual(cappedStoredTicks(half, TICKS_PER_UNIT, TICKS_PER_UNIT), half);
+
+  const footer = assignItemsFooterPence({
+    totalAmount: 0,
+    grandTotalPence: 0,
+    claimableSubtotalPence: 0,
+    payerId: 'adam',
+    serverUnclaimedPence: 0,
+    localUnassignedPence: 0,
+    items: [{
+      lineTotalCents: 635,
+      totalTicks: TICKS_PER_UNIT,
+      claims: [{ participantId: 'adam', isHost: true, ticks: half, status: 'paid' }],
+    }],
+  });
+  assertEqual(footer.billTotalPence, 635);
+  assertEqual(footer.unassignedPence, 318);
+});
+
+it('settles £6.35 chips only after both paid halves are claimed', () => {
+  const half = TICKS_PER_UNIT / 2;
+  const state = deriveReceiptSettlementState({
+    totalCents: 0,
+    claimableSubtotalPence: 0,
+    payerName: 'Adam',
+    payerId: 'adam',
+    items: [{
+      id: 'chips',
+      lineTotalCents: 635,
+      totalTicks: TICKS_PER_UNIT,
+      claims: [
+        { participantId: 'adam', isHost: true, ticks: half, status: 'paid' },
+        { participantId: 'jay', isHost: false, ticks: half, status: 'paid' },
+      ],
+    }],
+  });
+  assertEqual(state.totalPence, 635);
+  assertEqual(state.unclaimedPence, 0);
+  assertEqual(state.isSettled, true);
+  assertEqual(state.amountLeftPence, 0);
+});
+
+it('keeps a full chips claim at 100% when the line is fully ticked', () => {
+  const state = deriveReceiptSettlementState(receiptDetailSettlementInput({
+    totalAmount: 6.35,
+    grandTotalPence: 0,
+    payerName: 'Adam',
+    hostId: 'adam',
+    payerId: 'adam',
+    viewerIsHost: true,
+    items: [{
+      id: 'chips',
+      lineTotalCents: 635,
+      quantity: 1,
+      totalTicks: TICKS_PER_UNIT,
+      claimedTicks: TICKS_PER_UNIT,
+      splitMode: 'single',
+    }],
+    hostSelectedIds: ['chips'],
+    assigneesByItemId: { chips: ['adam'] },
+    sharedItems: [{
+      id: 'chips',
+      claimedBy: [{ id: 'seat', userId: 'adam', isHost: true, claimedTwelfths: null }],
+    }],
+    participants: [],
+  }));
+  assertEqual(state.totalPence, 635);
+  assertEqual(state.hostClaimedCents, 635);
+  assertEqual(state.unclaimedPence, 0);
+  assertEqual(state.isSettled, true);
+  assertEqual(cappedStoredTicks(null, TICKS_PER_UNIT, TICKS_PER_UNIT), TICKS_PER_UNIT);
+  assertEqual(cappedStoredTicks(TICKS_PER_UNIT, TICKS_PER_UNIT, TICKS_PER_UNIT), TICKS_PER_UNIT);
+  assertEqual(cappedStoredTicks(0, TICKS_PER_UNIT, TICKS_PER_UNIT), TICKS_PER_UNIT);
+
+  const footer = assignItemsFooterPence({
+    totalAmount: 57.31,
+    grandTotalPence: 5731,
+    claimableSubtotalPence: 5210,
+    serverUnclaimedPence: 5868,
+    localUnassignedPence: 5867,
+    items: [{ lineTotalCents: 5210, totalTicks: TICKS_PER_UNIT, claims: [] }],
+  });
+  assertEqual(footer.billTotalPence, 5731);
+  assertEqual(footer.unassignedPence, 5868);
 });
 
 it('wires the guest page hero to the web settlement adapter', () => {
