@@ -6,6 +6,7 @@ import {
   getReceiptStatusPill,
   heroRemainingLabel,
   participantShareLabel,
+  resolveReceiptConfirmShare,
 } from '../receiptViewModel';
 
 // The app tsconfig has no Node types; a typed require keeps tsc happy.
@@ -132,6 +133,31 @@ it('uses one status pill and a calm remaining figure', () => {
   assertEqual(getReceiptStatusPill({ settled: false, variancePence: 0, reconciliationStatus: 'EXACT_MATCH', remainingPence: 1000 }).label, '£10.00 remaining');
   assertEqual(heroRemainingLabel(1000), '£10.00 left to split');
   assertEqual(heroRemainingLabel(0), '£0.00 left');
+});
+
+it('adds an equal 3-way service share to the host total and leaves the same remainder unclaimed', () => {
+  const billTotalPence = 3806;
+  const share = resolveReceiptConfirmShare({
+    ledgerSummary: null,
+    currentUserId: 'host',
+    viewerIsHost: true,
+    serviceSplitMode: 'equal',
+    servicePence: 346,
+    discountPence: 0,
+    claimablePence: 3460,
+    equalPartySize: 3,
+    items: [
+      { lineTotalPence: 1680, totalTicks: 1, claimedTicks: 1 },
+      { lineTotalPence: 1780, totalTicks: 1, claimedTicks: 0 },
+    ],
+  });
+  assertEqual(share.itemsPence, 1680);
+  assertEqual(share.servicePence, 115);
+  assertEqual(share.subtitle, 'Service £1.15');
+  assertEqual(share.totalPence, 1795);
+  const unclaimedPence = billTotalPence - share.totalPence;
+  assertEqual(unclaimedPence, 2011);
+  assertEqual(share.totalPence + unclaimedPence, billTotalPence);
 });
 
 it("formats YOUR SHARE for the current user and a real first name for everyone else", () => {

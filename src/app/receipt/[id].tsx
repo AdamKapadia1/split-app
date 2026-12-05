@@ -977,12 +977,23 @@ export default function ReceiptLedgerScreen() {
       };
     }),
   });
+  const confirmTotalPence = confirmShare.totalPence > 0 ? confirmShare.totalPence : selectionPence;
+  const soloHostClaim = !settlement.isSettled && settlement.paidGuestCents === 0 && settlement.unpaidGuestCents === 0;
+  const balancedUnclaimedPence = confirmShare.itemsPence > 0 && soloHostClaim
+    ? Math.max(0, settlement.totalCents - confirmShare.totalPence)
+    : settlement.unclaimedCents;
+  const heroLabel = balancedUnclaimedPence === settlement.unclaimedCents
+    ? settlement.heroLabel
+    : `${formatPence(balancedUnclaimedPence)} left`;
+  const amountLeftPence = balancedUnclaimedPence === settlement.unclaimedCents
+    ? settlement.amountLeftCents
+    : balancedUnclaimedPence;
   const footerState = getReceiptFooterState({
     settled: headerSettled,
     selectedCount: hostPreviewIds.length,
     hasUnconfirmedChanges: viewerIsHost && confirmPhase !== 'confirmed' && (hostPreviewIds.length > 0 || confirmPhase === 'saving'),
     shareLinkShared: shareEnabled,
-    confirmAmountLabel: formatPence(selectionPence > 0 ? selectionPence : confirmShare.totalPence),
+    confirmAmountLabel: formatPence(confirmTotalPence),
     adjustmentPreview: confirmShare.subtitle,
     viewerIsHost,
     needsReview,
@@ -990,8 +1001,8 @@ export default function ReceiptLedgerScreen() {
   const footerButtons = applyConfirmFooter({
     buttons: footerState.buttons,
     phase: confirmPhase,
-    amountLabel: formatPence(selectionPence > 0 ? selectionPence : confirmShare.totalPence),
-    amountLeftCents: settlement.amountLeftCents,
+    amountLabel: formatPence(confirmTotalPence),
+    amountLeftCents: amountLeftPence,
     viewerIsHost,
     archived: headerSettled,
     needsReview,
@@ -1014,7 +1025,6 @@ export default function ReceiptLedgerScreen() {
     totalPence: receiptTotalMinor,
   });
   const totalPence = settlement.totalCents;
-  const amountLeftPence = settlement.amountLeftCents;
   const claimedOrPaidRatio = totalPence > 0
     ? Math.min(1, Math.max(0, (totalPence - amountLeftPence) / totalPence))
     : 0;
@@ -1240,7 +1250,7 @@ export default function ReceiptLedgerScreen() {
           <Text style={styles.heroMeta}>{`Total ${formatPence(settlement.totalCents)} · Paid by ${payerName}`}</Text>
           {tableLabel ? <Text style={styles.tableChip}>{tableLabel}</Text> : null}
           <View style={styles.heroFigureRow}>
-            <Text style={styles.heroFigure}>{settlement.heroLabel}</Text>
+            <Text style={styles.heroFigure}>{heroLabel}</Text>
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={statusPill.label}
@@ -1289,7 +1299,11 @@ export default function ReceiptLedgerScreen() {
           </View>
           <View style={styles.progressMetaRow}>
             <Text style={styles.progressMeta}>{`${settlement.claimedItemsCount} of ${settlement.totalItemsCount} items claimed`}</Text>
-            <Text style={[styles.progressMeta, styles.progressMetaEnd]}>{settlement.subLabel}</Text>
+            <Text style={[styles.progressMeta, styles.progressMetaEnd]}>
+              {balancedUnclaimedPence === settlement.unclaimedCents
+                ? settlement.subLabel
+                : settlement.subLabel.replace(formatPence(settlement.unclaimedCents), formatPence(balancedUnclaimedPence))}
+            </Text>
           </View>
           {showHeroShare ? (
             <Pressable
@@ -1539,7 +1553,7 @@ export default function ReceiptLedgerScreen() {
                     showConfirmNotice(confirmItemsSuccessMessage(confirmShare.totalPence, settlement.unclaimedCents));
                     return;
                   }
-                  void confirmHostItems(selectionPence > 0 ? selectionPence : confirmShare.totalPence, settlement.unclaimedCents);
+                  void confirmHostItems(confirmTotalPence, balancedUnclaimedPence);
                   return;
                 }
                 if (button.id === 'share') {
