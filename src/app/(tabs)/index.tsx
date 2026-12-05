@@ -32,6 +32,7 @@ import { mapErrorToUserMessage, mapSettlementNudgeError } from '@/utils/errorMap
 import { logger } from '@/utils/logger';
 import { formatSmartDate } from '@/utils/formatSmartDate';
 import {
+  awaitingFreshHomeFeed,
   EMPTY_HOME_BANNER_PARAMS,
   HOME_BANNER_VISIBLE_MS,
   planHomeBanner,
@@ -144,6 +145,7 @@ export default function HomeScreen() {
   const [error, setError] = useState<string | null>(null);
   const [nudgingId, setNudgingId] = useState<string | null>(null);
   const [nudgedIds, setNudgedIds] = useState<ReadonlySet<string>>(new Set());
+  const [feedVersion, setFeedVersion] = useState(0);
   const hasLoadedRef = useRef(false);
   const requestIdRef = useRef(0);
   const mountedRef = useRef(true);
@@ -190,6 +192,7 @@ export default function HomeScreen() {
       const profile = await groupService.getAccountProfile(userId).catch(() => null);
       if (!shouldCommitHomeFeed(requestId, requestIdRef.current, mounted())) return;
       setFeed(receipts);
+      setFeedVersion((version) => version + 1);
       hasLoadedRef.current = true;
       setProfileFullName(profile?.fullName ?? null);
       setError(null);
@@ -232,8 +235,26 @@ export default function HomeScreen() {
     void load('silent');
   });
 
-  const feedPending = Boolean(userId) && feed === null;
-  const bannerDecision = planHomeBanner(params, feed, { pending: feedPending });
+  // A settled banner is checked against the first feed loaded after it arrived,
+  // never the feed Home kept from before the settle.
+  const bannerArrivalKey = [
+    params.bannerReceiptId ?? '',
+    params.bannerKind ?? '',
+    params.settledNotice ?? '',
+    params.bannerTotal ?? '',
+  ].join('|');
+  const [bannerArrival, setBannerArrival] = useState({ key: bannerArrivalKey, feedVersion });
+  if (bannerArrival.key !== bannerArrivalKey) {
+    setBannerArrival({ key: bannerArrivalKey, feedVersion });
+  }
+  const arrivalFeedVersion = bannerArrival.key === bannerArrivalKey ? bannerArrival.feedVersion : feedVersion;
+  const staleBannerFeed = awaitingFreshHomeFeed({
+    bannerReceiptId: params.bannerReceiptId,
+    feedVersion,
+    arrivalFeedVersion,
+  });
+  const feedPending = Boolean(userId) && (feed === null || staleBannerFeed);
+  const bannerDecision = planHomeBanner(params, staleBannerFeed ? null : feed, { pending: feedPending });
   const [dismissedBannerToken, setDismissedBannerToken] = useState<string | null>(null);
   if (bannerDecision.token === 'idle' && dismissedBannerToken !== null) {
     setDismissedBannerToken(null);

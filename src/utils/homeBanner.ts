@@ -314,6 +314,21 @@ function evaluate(input: HomeBannerInput, receipts: readonly HomeBannerReceipt[]
   }, false);
 }
 
+/**
+ * True while Home is still showing the feed it had before this banner arrived.
+ * A mounted Home tab keeps its old feed until the focus refresh lands, and that
+ * feed still lists the receipt as open, so a real settled banner would be dropped.
+ * Only a banner tied to a receipt id waits.
+ */
+export function awaitingFreshHomeFeed(input: {
+  bannerReceiptId: unknown;
+  feedVersion: number;
+  arrivalFeedVersion: number;
+}): boolean {
+  if (!cleanId(input.bannerReceiptId)) return false;
+  return input.feedVersion === input.arrivalFeedVersion;
+}
+
 export function planHomeBanner(
   input: HomeBannerInput | null | undefined,
   receipts?: readonly HomeBannerReceipt[] | null,

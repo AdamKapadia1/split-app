@@ -1,4 +1,5 @@
 import {
+  awaitingFreshHomeFeed,
   bannerForHostAction,
   formatSettledHomeBanner,
   guardHomeBanner,
@@ -264,6 +265,45 @@ it('keeps settled banner emission behind the guard on Home, assign, and receipt 
   assertTrue(!detail.includes("settledNotice: '1'"), 'receipt detail does not hard-code a settled banner');
   assertTrue(detail.includes('confirmItemsSuccessMessage'), 'confirm keeps its own success copy');
   assertTrue(!detail.includes('summary.isFullySettled'), 'the ledger settled flag is not the hero');
+});
+
+it('a mounted Home waits for a fresh feed before checking a settled banner', () => {
+  // Home kept the feed from before the settle, where Tesco is still open.
+  assertTrue(
+    awaitingFreshHomeFeed({ bannerReceiptId: 'tesco', feedVersion: 3, arrivalFeedVersion: 3 }),
+    'the pre-settle feed is not used to judge the banner',
+  );
+  const held = planHomeBanner({
+    kind: 'settled',
+    merchant: 'Tesco',
+    totalPence: 1500,
+    remainingPence: 0,
+    isSettled: true,
+    receiptId: 'tesco',
+  }, null, { pending: true });
+  assertEqual(held.banner, null);
+  assertEqual(held.clearParams, false);
+
+  // The refresh lands: a settled feed shows the banner, an open feed still blocks it.
+  assertTrue(
+    !awaitingFreshHomeFeed({ bannerReceiptId: 'tesco', feedVersion: 4, arrivalFeedVersion: 3 }),
+    'the next feed is checked',
+  );
+  const payload = {
+    kind: 'settled',
+    merchant: 'Tesco',
+    totalPence: 1500,
+    remainingPence: 0,
+    isSettled: true,
+    receiptId: 'tesco',
+  };
+  const settledFeed: HomeBannerReceipt[] = [{ id: 'tesco', merchantName: 'Tesco', settled: true, settlement: { isSettled: true, status: 'all_settled', unclaimedPence: 0, remainingPence: 0 } }];
+  assertEqual(planHomeBanner(payload, settledFeed).banner?.text ?? null, '✓ Tesco (£15.00) settled');
+  assertEqual(planHomeBanner(payload, [OPEN_TESCO]).banner, null);
+
+  // Banners without a receipt id, and an empty param set, never wait.
+  assertTrue(!awaitingFreshHomeFeed({ bannerReceiptId: '', feedVersion: 2, arrivalFeedVersion: 2 }), 'no id, no wait');
+  assertTrue(!awaitingFreshHomeFeed({ bannerReceiptId: undefined, feedVersion: 0, arrivalFeedVersion: 0 }), 'no params, no wait');
 });
 
 let failed = 0;
