@@ -21,7 +21,9 @@ import { useWelcomeTitle } from '@/lib/welcomeSession';
 import { supabase } from '@/lib/supabase';
 import { useSupabaseSession } from '@/lib/use-session';
 import { groupService } from '@/services/GroupService';
+import { useForegroundRefresh } from '@/hooks/useForegroundRefresh';
 import { fetchHomeFeed, shouldCommitHomeFeed, type HomeFeedReceipt } from '@/services/HomeFeedService';
+import { subscribeSettlementChanged } from '@/services/settlementEvents';
 import { sendSettlementNudge, unregisterPushTokenAsync } from '@/services/NotificationService';
 import { theme } from '@/theme/theme';
 import { velor, type VelorTone } from '@/theme/velorVisuals';
@@ -37,7 +39,7 @@ import {
   type HomeBalanceReceipt,
   type HomeBalances,
 } from '@/utils/homeBalances';
-import { deriveHomeSettlementHero, historyReceiptBadge, recentOpenSplits, type HomeSettlementHero } from '@/utils/receiptSettlementState';
+import { deriveHomeSettlementMetrics, historyReceiptBadge, recentOpenSplits, type HomeSettlementMetrics } from '@/utils/receiptSettlementState';
 import { createTapId } from '@/utils/notifications';
 
 const CARD = luxury.bgElevated;
@@ -82,6 +84,15 @@ function relativeDate(iso: string) {
   const days = Math.floor(hours / 24);
   if (days < 14) return `${days}d ago`;
   return formatSmartDate(iso);
+}
+
+function viewerOwesOnReceipt(receipt: HomeFeedReceipt, viewerId: string | null): number {
+  if (!viewerId || receipt.settlement.isSettled) return 0;
+  const payerId = receipt.paidBy || receipt.hostId;
+  if (!payerId || payerId === viewerId) return 0;
+  return receipt.shares.reduce((sum, share) => (
+    share.userId === viewerId && share.amountPence > 0 ? sum + share.amountPence : sum
+  ), 0);
 }
 
 function toBalanceReceipt(receipt: HomeFeedReceipt): HomeBalanceReceipt {
@@ -193,10 +204,23 @@ export default function HomeScreen() {
     void load('silent');
   });
 
+  useEffect(() => subscribeSettlementChanged(() => {
+    void load('silent');
+  }), [load]);
+
+  useForegroundRefresh(() => {
+    void load('silent');
+  });
+
   const balances = feed
     ? computeHomeBalances(feed.map(toBalanceReceipt), userId)
     : EMPTY_BALANCES;
-  const hero = deriveHomeSettlementHero((feed ?? []).map((receipt) => receipt.settlement));
+  const hero = deriveHomeSettlementMetrics((feed ?? []).map((receipt) => ({
+    hostId: receipt.hostId,
+    paidBy: receipt.paidBy,
+    settlement: receipt.settlement,
+    viewerOwesPence: viewerOwesOnReceipt(receipt, userId),
+  })), userId);
   const recent = recentOpenSplits(feed ?? [], 3);
   const identity = resolveMemberIdentity({
     metadata: session?.user.user_metadata,
@@ -294,7 +318,7 @@ export default function HomeScreen() {
 
           {feed !== null ? (
             <>
-              <HeroCard hero={hero} balances={balances} />
+              <HeroCard metrics={hero} />
               <View style={styles.quickRow}>
                 <GlossyButton
                   variant="iris"
@@ -441,52 +465,49 @@ export default function HomeScreen() {
   );
 }
 
-function heroTone(hero: HomeSettlementHero, balances: HomeBalances): VelorTone {
-  if (!hero.allSettled) return 'amber';
-  if (balances.status === 'owes') return 'amber';
-  if (balances.status === 'owed') return 'iris';
-  return 'mint';
+function heroTone(metrics: HomeSettlementMetrics): VelorTone {
+  if (metrics.allSettled) return 'mint';
+  if (metrics.youOwePence > 0 && metrics.owedToYouPence === 0) return 'amber';
+  return 'iris';
 }
 
 function subBalanceInk(amount: number, active: string) {
   return amount > 0 ? active : velor.zero;
 }
 
-function HeroCard({ hero, balances }: { hero: HomeSettlementHero; balances: HomeBalances }) {
-  const open = !hero.allSettled;
-  const parts = formatPenceParts(open ? hero.amountLeftPence : Math.abs(balances.netPence));
-  const settled = !open && balances.status === 'settled';
-  const statusLabel = open
-    ? hero.statusLabel
-    : balances.status === 'owed' ? "YOU'RE OWED" : balances.status === 'owes' ? 'YOU OWE' : 'ALL SETTLED UP';
+function HeroCard({ metrics }: { metrics: HomeSettlementMetrics }) {
+  const open = !metrics.allSettled;
+  const parts = formatPenceParts(metrics.headlinePence);
+  const settled = metrics.allSettled;
+  const statusLabel = metrics.statusLabel;
   const pill = settled
     ? { fill: 'rgba(46, 229, 157, 0.12)', border: 'rgba(46, 229, 157, 0.28)', dot: velor.mint, text: velor.mintText }
-    : balances.status === 'owes'
+    : metrics.youOwePence > 0 && metrics.owedToYouPence === 0
       ? { fill: 'rgba(255, 181, 71, 0.12)', border: 'rgba(255, 181, 71, 0.28)', dot: velor.amber, text: '#FFD089' }
       : { fill: 'rgba(124, 140, 255, 0.14)', border: 'rgba(124, 140, 255, 0.34)', dot: velor.iris, text: '#C5CDFF' };
-  const owedInk = subBalanceInk(balances.owedToYouPence, velor.mint);
-  const oweInk = subBalanceInk(balances.youOwePence, velor.amber);
+  const owedInk = subBalanceInk(metrics.owedToYouPence, velor.mint);
+  const oweInk = subBalanceInk(metrics.youOwePence, velor.amber);
 
   return (
-    <BrushedHeroCard tone={heroTone(hero, balances)} style={styles.hero} contentStyle={styles.heroContent}>
+    <BrushedHeroCard tone={heroTone(metrics)} style={styles.hero} contentStyle={styles.heroContent}>
       <View style={styles.heroTop}>
         <View style={[styles.heroStatus, { backgroundColor: pill.fill, borderColor: pill.border }]}>
           <View style={[styles.statusDot, { backgroundColor: pill.dot, shadowColor: pill.dot }]} />
           <Text style={[styles.heroStatusText, { color: pill.text }]}>{statusLabel}</Text>
         </View>
       </View>
-      <Text accessibilityLabel={open ? hero.caption : poundsLabel(balances.netPence)} style={styles.heroAmount}>
+      <Text accessibilityLabel={open ? metrics.caption : poundsLabel(0)} style={styles.heroAmount}>
         <Text style={styles.heroPounds}>{`£${parts.pounds}`}</Text>
         <Text style={styles.heroPence}>{parts.pence}</Text>
       </Text>
-      {open ? <Text style={styles.heroCaption}>{hero.caption}</Text> : null}
+      {open ? <Text style={styles.heroCaption}>{metrics.caption}</Text> : null}
       <View style={styles.heroSplit}>
         <View style={styles.heroPill}>
           <View style={styles.heroPillLabel}>
             <View style={[styles.dot, { backgroundColor: owedInk }]} />
             <Text style={styles.heroPillCaption}>Owed to you</Text>
           </View>
-          <Text style={[styles.heroPillAmount, { color: owedInk }]}>{poundsLabel(balances.owedToYouPence)}</Text>
+          <Text style={[styles.heroPillAmount, { color: owedInk }]}>{poundsLabel(metrics.owedToYouPence)}</Text>
         </View>
         <View style={styles.heroDivider} />
         <View style={styles.heroPill}>
@@ -494,7 +515,7 @@ function HeroCard({ hero, balances }: { hero: HomeSettlementHero; balances: Home
             <View style={[styles.dot, { backgroundColor: oweInk }]} />
             <Text style={styles.heroPillCaption}>You owe</Text>
           </View>
-          <Text style={[styles.heroPillAmount, { color: oweInk }]}>{poundsLabel(balances.youOwePence)}</Text>
+          <Text style={[styles.heroPillAmount, { color: oweInk }]}>{poundsLabel(metrics.youOwePence)}</Text>
         </View>
       </View>
     </BrushedHeroCard>

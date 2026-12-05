@@ -1,7 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, LayoutAnimation, Modal, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View, type ScrollViewInstance } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
@@ -13,11 +13,13 @@ import { CategoryIconTile } from '@/components/CategoryIconTile';
 import { MoneyText } from '@/components/MoneyText';
 import { PaymentSheetModal, type MarkPaidResult } from '@/components/PaymentSheetModal';
 import { StatusPill } from '@/components/StatusPill';
+import { useForegroundRefresh } from '@/hooks/useForegroundRefresh';
 import { useReceiptLedgerRealtime } from '@/hooks/useReceiptLedgerRealtime';
 import { supabase } from '@/lib/supabase';
 import { useSupabaseSession } from '@/lib/use-session';
 import { compareGroupMembers, GroupServiceError, groupService, type GroupMemberProfile } from '@/services/GroupService';
 import { createIdempotencyKey, SettlementServiceError, settlementService, type GroupLedgerData } from '@/services/SettlementService';
+import { subscribeSettlementChanged } from '@/services/settlementEvents';
 import { theme } from '@/theme/theme';
 import type { VelorTone } from '@/theme/velorVisuals';
 import type { Receipt, ReceiptSplit, Settlement } from '@/types/database.types';
@@ -266,6 +268,14 @@ export default function GroupLedgerScreen() {
   useReceiptLedgerRealtime(() => {
     void loadLedger('refresh');
   }, groupId && GROUP_ID.test(groupId) ? groupId : null);
+
+  useEffect(() => subscribeSettlementChanged(() => {
+    void loadLedger('refresh');
+  }), [loadLedger]);
+
+  useForegroundRefresh(() => {
+    void loadLedger('refresh');
+  });
 
   const spent = rowsOf(receipts).reduce((sum, receipt) => sum + Number(receipt?.total_amount || 0), 0);
   const totalSpendMinor = toMinorUnits(spent);

@@ -2,6 +2,7 @@ import { supabase } from '@/lib/supabase';
 import { logger } from '@/utils/logger';
 import { settlementFromStoredReceipt, type ReceiptSettlementState, type StoredSettlementLine } from '@/utils/receiptSettlementState';
 import { hydrateReceiptsWithSettlementState, type SettlementHydrationClient } from '@/services/receiptSettlementHydration';
+import { emitSettlementChanged, registerSettlementCache } from '@/services/settlementEvents';
 import type {
   Receipt,
   ReceiptSplit,
@@ -158,7 +159,9 @@ class SettlementService {
       const client = requireClient();
       const { data, error } = await client.rpc('record_settlement', args);
       if (error) throw error;
-      return parseSettlement(firstRpcRow(data));
+      const saved = parseSettlement(firstRpcRow(data));
+      emitSettlementChanged(saved.group_id);
+      return saved;
     } catch (error) {
       throw asSettlementError(error, 'SAVE_FAILED', 'Could not record this payment.');
     }
@@ -171,7 +174,9 @@ class SettlementService {
       const client = requireClient();
       const { data, error } = await client.rpc('void_settlement', args);
       if (error) throw error;
-      return parseSettlement(firstRpcRow(data));
+      const saved = parseSettlement(firstRpcRow(data));
+      emitSettlementChanged(saved.group_id);
+      return saved;
     } catch (error) {
       throw asSettlementError(error, 'SAVE_FAILED', 'Could not void this settlement.');
     }
@@ -179,6 +184,14 @@ class SettlementService {
 }
 
 export const settlementService = new SettlementService();
+
+let settlementReadCacheEpoch = 0;
+
+export function clearSettlementServiceCache(): void {
+  settlementReadCacheEpoch += 1;
+}
+
+registerSettlementCache(clearSettlementServiceCache);
 
 async function loadSplitsForReceipts(client: NonNullable<typeof supabase>, receipts: { id?: unknown }[]) {
   const ids = receipts.flatMap((receipt) => (typeof receipt.id === 'string' && receipt.id ? [receipt.id] : []));

@@ -540,6 +540,46 @@ export function recentOpenSplits<T extends { settlement: { isSettled: boolean } 
   return rows.filter((receipt) => receipt?.settlement?.isSettled !== true).slice(0, cap);
 }
 
+export type ParticipantPaidInput = {
+  participantId?: string | null;
+  userId?: string | null;
+  guestSessionId?: string | null;
+  isHost?: boolean | null;
+  /** `receipt_share_participants.is_paid`, or a ledger `paid` flag. */
+  isPaid?: boolean | null;
+  paidAt?: string | null;
+  settledAt?: string | null;
+  /** `paid` or `settled` on a claim, split, or settlement row. */
+  status?: string | null;
+  payerId?: string | null;
+  hostId?: string | null;
+};
+
+/**
+ * Whether this person has paid their share.
+ * The host and the payer are never unpaid guests. A guest is paid when the
+ * share row says so (`is_paid`, `paid_at`, `settled_at`) or the claim status
+ * is `paid`.
+ */
+export function resolveParticipantPaidStatus(input: ParticipantPaidInput): boolean {
+  const userId = textId(input.userId);
+  const participantId = textId(input.participantId);
+  const payerId = textId(input.payerId);
+  const hostId = textId(input.hostId);
+  if (input.isHost === true) return true;
+  if (payerId && (userId === payerId || participantId === payerId)) return true;
+  if (hostId && (userId === hostId || participantId === hostId)) return true;
+  if (input.isPaid === true) return true;
+  if (textId(input.paidAt)) return true;
+  if (textId(input.settledAt)) return true;
+  const status = textId(input.status).toLowerCase();
+  return status === 'paid' || status === 'settled';
+}
+
+function textId(value: string | null | undefined): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
 export type HomeSettlementHero = {
   allSettled: boolean;
   openSplitCount: number;
@@ -549,6 +589,71 @@ export type HomeSettlementHero = {
   statusLabel: string;
   caption: string;
 };
+
+export type HomeMetricReceipt = {
+  hostId?: string | null;
+  paidBy?: string | null;
+  settlement: ReceiptSettlementState;
+  /** Unpaid pence the signed-in person owes on a bill someone else paid. */
+  viewerOwesPence?: number;
+};
+
+export type HomeSettlementMetrics = HomeSettlementHero & {
+  owedToYouPence: number;
+  youOwePence: number;
+  headlinePence: number;
+};
+
+/**
+ * Home hero figures from one settlement list.
+ * `headlinePence` is `owedToYouPence + youOwePence + unclaimedPence`, so the
+ * main figure and the two sub-metrics cannot disagree.
+ */
+export function deriveHomeSettlementMetrics(
+  receipts: readonly HomeMetricReceipt[] | null | undefined,
+  currentUserId: string | null | undefined,
+): HomeSettlementMetrics {
+  const viewer = textId(currentUserId);
+  const rows = Array.isArray(receipts) ? receipts : [];
+  let owedToYouPence = 0;
+  let youOwePence = 0;
+  let unclaimedPence = 0;
+  let unpaidGuestPence = 0;
+  let openSplitCount = 0;
+  for (const row of rows) {
+    const state = row?.settlement;
+    if (!state || state.isSettled === true) continue;
+    openSplitCount += 1;
+    const unclaimed = nonNegative(state.unclaimedPence);
+    const unpaid = nonNegative(state.unpaidGuestPence);
+    unclaimedPence += unclaimed;
+    unpaidGuestPence += unpaid;
+    const payer = textId(row.paidBy) || textId(row.hostId);
+    if (viewer && payer === viewer) owedToYouPence += unpaid;
+    else youOwePence += nonNegative(row.viewerOwesPence ?? 0);
+  }
+  const headlinePence = owedToYouPence + youOwePence + unclaimedPence;
+  const allSettled = openSplitCount === 0;
+  const statusLabel = allSettled
+    ? 'ALL SETTLED UP'
+    : openSplitCount === 1 ? '1 OPEN SPLIT' : `${openSplitCount} OPEN SPLITS`;
+  const captionParts: string[] = [];
+  if (unclaimedPence > 0) captionParts.push(`${formatPence(unclaimedPence)} unclaimed`);
+  if (owedToYouPence > 0) captionParts.push(`${formatPence(owedToYouPence)} owed`);
+  if (youOwePence > 0) captionParts.push(`${formatPence(youOwePence)} you owe`);
+  return {
+    allSettled,
+    openSplitCount,
+    unclaimedPence,
+    unpaidGuestPence,
+    amountLeftPence: headlinePence,
+    owedToYouPence,
+    youOwePence,
+    headlinePence,
+    statusLabel,
+    caption: allSettled ? 'All settled up' : captionParts.join(' · ') || statusLabel.toLowerCase(),
+  };
+}
 
 /**
  * Home hero. A £0 guest-share net is not "all settled" while any bill still

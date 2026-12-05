@@ -16,11 +16,13 @@ import { SmokedGlassCard } from '@/components/SmokedGlassCard';
 import { VelorBrand } from '@/components/VelorBrand';
 import { VelorHeader } from '@/components/VelorHeader';
 import { luxury } from '@/constants/theme';
+import { useForegroundRefresh } from '@/hooks/useForegroundRefresh';
 import { useReceiptLedgerRealtime } from '@/hooks/useReceiptLedgerRealtime';
 import { resolveMemberIdentity } from '@/lib/memberName';
 import { supabase } from '@/lib/supabase';
 import { useSupabaseSession } from '@/lib/use-session';
 import { groupService, subscribeGroupList, type GroupBalanceSummary } from '@/services/GroupService';
+import { subscribeSettlementChanged } from '@/services/settlementEvents';
 import { unregisterPushTokenAsync } from '@/services/NotificationService';
 import { theme } from '@/theme/theme';
 import { velor } from '@/theme/velorVisuals';
@@ -140,6 +142,14 @@ export default function GroupsScreen() {
   );
 
   useReceiptLedgerRealtime(() => {
+    void fetchGroups('refresh');
+  });
+
+  useEffect(() => subscribeSettlementChanged(() => {
+    void fetchGroups('refresh');
+  }), [fetchGroups]);
+
+  useForegroundRefresh(() => {
     void fetchGroups('refresh');
   });
 

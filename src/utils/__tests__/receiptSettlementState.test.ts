@@ -1,5 +1,6 @@
 import { TICKS_PER_UNIT } from '../ledgerMath';
 import { assignItemsFooterPence } from '../splitFooter';
+import { emitSettlementChanged, subscribeSettlementChanged } from '../../services/settlementEvents';
 import {
   applyConfirmFooter,
   buildHostSelectionFingerprint,
@@ -11,11 +12,13 @@ import {
   deriveGroupSettlementState,
   deriveHistorySettlementSummary,
   deriveHomeSettlementHero,
+  deriveHomeSettlementMetrics,
   deriveReceiptSettlementState,
   deriveWebGuestSettlementState,
   groupListStatusLabel,
   historyReceiptBadge,
   recentOpenSplits,
+  resolveParticipantPaidStatus,
   summarizeGroupList,
   hostSelectedPenceFromFingerprint,
   receiptDetailSettlementInput,
@@ -1122,6 +1125,128 @@ it('keeps a full chips claim at 100% when the line is fully ticked', () => {
   });
   assertEqual(footer.billTotalPence, 5731);
   assertEqual(footer.unassignedPence, 5868);
+});
+
+function paidShare(itemId: string, participantId: string, ticks: number, paid: boolean, host = false) {
+  return {
+    itemId,
+    participantId,
+    ticks,
+    isHost: host,
+    paid: resolveParticipantPaidStatus({
+      participantId,
+      userId: host ? participantId : null,
+      isHost: host,
+      isPaid: paid,
+      status: paid ? 'paid' : 'claimed',
+      payerId: 'adam',
+      hostId: 'adam',
+    }),
+  };
+}
+
+it('keeps ANOTHER BROTHER and Mollie owed until every guest is paid, then settles both tabs', () => {
+  const ticks = 100;
+  const brotherItems = [
+    openLine('adam-item', 1400, ticks),
+    openLine('el', 1050, ticks),
+    openLine('ho', 1200, ticks),
+    openLine('le', 1250, ticks),
+  ];
+  const brother = (paid: readonly string[]) => settlementFromStoredReceipt({
+    totalAmount: 49,
+    grandTotalPence: 4900,
+    claimableSubtotalPence: 0,
+    hostId: 'adam',
+    payerId: 'adam',
+    payerName: 'Adam',
+    items: brotherItems,
+    shareClaims: [
+      paidShare('adam-item', 'adam', ticks, true, true),
+      paidShare('el', 'el', ticks, paid.includes('el')),
+      paidShare('ho', 'ho', ticks, paid.includes('ho')),
+      paidShare('le', 'le', ticks, paid.includes('le')),
+    ],
+  });
+  const molliesOpen = settlementFromStoredReceipt({
+    totalAmount: 38.06,
+    grandTotalPence: 3806,
+    claimableSubtotalPence: 0,
+    hostId: 'adam',
+    payerId: 'adam',
+    items: [openLine('m-host', 1518, ticks), openLine('m-guest', 2288, ticks)],
+    shareClaims: [
+      paidShare('m-host', 'adam', ticks, true, true),
+      paidShare('m-guest', 'guest', ticks, false),
+    ],
+  });
+
+  const openBrother = brother([]);
+  assertEqual(openBrother.unclaimedPence, 0);
+  assertEqual(openBrother.unpaidGuestPence, 3500);
+  assertEqual(openBrother.isSettled, false);
+  assertEqual(historyReceiptBadge(openBrother).label, '£35.00 owed');
+
+  const partial = brother(['el']);
+  assertEqual(partial.unpaidGuestPence, 2450);
+  assertEqual(partial.isSettled, false);
+  const partialHome = deriveHomeSettlementMetrics([
+    { hostId: 'adam', paidBy: 'adam', settlement: partial },
+  ], 'adam');
+  assertEqual(partialHome.owedToYouPence, 2450);
+  assertEqual(partialHome.youOwePence, 0);
+  assertEqual(partialHome.headlinePence, 2450);
+
+  const openHome = deriveHomeSettlementMetrics([
+    { hostId: 'adam', paidBy: 'adam', settlement: openBrother },
+    { hostId: 'adam', paidBy: 'adam', settlement: molliesOpen },
+  ], 'adam');
+  assertEqual(openHome.owedToYouPence, 5788);
+  assertEqual(openHome.youOwePence, 0);
+  assertEqual(openHome.unclaimedPence, 0);
+  assertEqual(openHome.headlinePence, 5788);
+  assertEqual(openHome.openSplitCount, 2);
+  assertEqual(openHome.headlinePence, openHome.owedToYouPence + openHome.youOwePence + openHome.unclaimedPence);
+
+  const settledBrother = brother(['el', 'ho', 'le']);
+  assertEqual(settledBrother.unclaimedPence, 0);
+  assertEqual(settledBrother.unpaidGuestPence, 0);
+  assertEqual(settledBrother.isSettled, true);
+  const settledMollies = settlementFromStoredReceipt({
+    totalAmount: 38.06,
+    grandTotalPence: 3806,
+    claimableSubtotalPence: 0,
+    hostId: 'adam',
+    payerId: 'adam',
+    items: [openLine('m-host', 1518, ticks), openLine('m-guest', 2288, ticks)],
+    shareClaims: [
+      paidShare('m-host', 'adam', ticks, true, true),
+      paidShare('m-guest', 'guest', ticks, true),
+    ],
+  });
+  assertEqual(settledMollies.isSettled, true);
+  const settledHome = deriveHomeSettlementMetrics([
+    { hostId: 'adam', paidBy: 'adam', settlement: settledBrother },
+    { hostId: 'adam', paidBy: 'adam', settlement: settledMollies },
+  ], 'adam');
+  assertEqual(settledHome.allSettled, true);
+  assertEqual(settledHome.openSplitCount, 0);
+  assertEqual(settledHome.owedToYouPence, 0);
+  assertEqual(settledHome.youOwePence, 0);
+  assertEqual(settledHome.headlinePence, 0);
+  assertEqual(settledHome.statusLabel, 'ALL SETTLED UP');
+  assertEqual(deriveHistorySettlementSummary([settledBrother, settledMollies]).settledCount, 2);
+  assertEqual(deriveGroupSettlementState([settledBrother]).groupStatus, 'all_settled');
+  assertTrue(deriveGroupSettlementState([openBrother]).groupStatus !== 'all_settled', 'Brunch settled while guests still owe');
+
+  const seen: (string | undefined)[] = [];
+  const stop = subscribeSettlementChanged((id) => {
+    seen.push(id);
+  });
+  emitSettlementChanged('brother');
+  stop();
+  emitSettlementChanged('mollies');
+  assertEqual(seen, ['brother']);
 });
 
 it('wires the guest page hero to the web settlement adapter', () => {

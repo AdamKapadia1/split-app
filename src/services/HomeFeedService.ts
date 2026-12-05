@@ -4,9 +4,17 @@ import { logger } from '@/utils/logger';
 import { toMinorUnits } from '@/utils/money';
 import { NUDGE_COOLDOWN_MS } from '@/utils/notifications';
 import { hydrateReceiptsWithSettlementState, SETTLEMENT_HEADER_COLUMNS, type SettlementHydrationClient } from '@/services/receiptSettlementHydration';
+import { registerSettlementCache } from '@/services/settlementEvents';
 import { settlementFromStoredReceipt, type ReceiptSettlementState } from '@/utils/receiptSettlementState';
 
 const HOME_RECEIPT_LIMIT = 1000;
+let homeFeedCacheEpoch = 0;
+
+export function clearHomeFeedCache(): void {
+  homeFeedCacheEpoch += 1;
+}
+
+registerSettlementCache(clearHomeFeedCache);
 const CHUNK = 80;
 
 const OP = {

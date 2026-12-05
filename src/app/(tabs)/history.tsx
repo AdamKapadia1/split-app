@@ -18,7 +18,9 @@ import { luxury } from '@/constants/theme';
 import { resolveMemberIdentity } from '@/lib/memberName';
 import { supabase } from '@/lib/supabase';
 import { useSupabaseSession } from '@/lib/use-session';
+import { useForegroundRefresh } from '@/hooks/useForegroundRefresh';
 import { groupService, subscribeGroupList, type AccountProfile, type MemberGroup } from '@/services/GroupService';
+import { emitSettlementChanged, subscribeSettlementChanged } from '@/services/settlementEvents';
 import { unregisterPushTokenAsync } from '@/services/NotificationService';
 import { isAbortError, receiptService } from '@/services/ReceiptService';
 import { theme } from '@/theme/theme';
@@ -324,6 +326,14 @@ export default function HistoryScreen() {
     }, [loadFirstPage, loadGroups, loadProfile]),
   );
 
+  useEffect(() => subscribeSettlementChanged(() => {
+    void loadFirstPage('refresh');
+  }), [loadFirstPage]);
+
+  useForegroundRefresh(() => {
+    void loadFirstPage('refresh');
+  });
+
   async function handleLogout() {
     if (!supabase) return;
     setAccountOpen(false);
@@ -368,6 +378,7 @@ export default function HistoryScreen() {
         return;
       }
 
+      emitSettlementChanged(id);
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
     } catch {
       logger.error('receipt delete', { code: 'DELETE_FAILED' });

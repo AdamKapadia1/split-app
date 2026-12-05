@@ -1,5 +1,6 @@
 import { getWebBaseUrl } from '@/lib/url';
 import { supabase } from '@/lib/supabase';
+import { emitSettlementChanged } from '@/services/settlementEvents';
 
 import {
   asRecord,
@@ -183,7 +184,9 @@ class BillShareService {
       });
       if (error) throw error;
       if (data == null) return null;
-      return parseSharedBill(data);
+      const bill = parseSharedBill(data);
+      emitSettlementChanged(bill?.bill.id);
+      return bill;
     } catch (error) {
       throw asShareError(error, 'FAILED', 'Could not update this split.', 'mutateSharedBill');
     }
@@ -212,7 +215,9 @@ class BillShareService {
       });
       if (error) throw error;
       if (data == null) return null;
-      return parseHostClaimState(data);
+      const state = parseHostClaimState(data);
+      emitSettlementChanged(id);
+      return state;
     } catch (error) {
       throw asShareError(error, 'FAILED', 'Could not update your items.', 'setHostClaims');
     }
@@ -229,7 +234,9 @@ class BillShareService {
       });
       if (error) throw error;
       if (data == null) return null;
-      return parseHostClaimState(data);
+      const state = parseHostClaimState(data);
+      emitSettlementChanged(id);
+      return state;
     } catch (error) {
       throw asShareError(error, 'FAILED', 'Could not confirm your items.', 'confirmHostItems');
     }

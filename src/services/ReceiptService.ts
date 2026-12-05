@@ -16,6 +16,7 @@ import {
 import { reportClassifiedError } from '@/utils/sentry';
 import { settlementFromStoredReceipt, type ReceiptSettlementState } from '@/utils/receiptSettlementState';
 import { hydrateReceiptsWithSettlementState, type SettlementHydrationClient } from '@/services/receiptSettlementHydration';
+import { emitSettlementChanged, registerSettlementCache } from '@/services/settlementEvents';
 import { toMinorUnits } from '@/utils/money';
 import type { ShareSeat } from '@/utils/splitRoster';
 import { parseLedgerSummary, type CanonicalLedgerSummary } from '@/utils/canonicalLedger';
@@ -41,6 +42,13 @@ type ReceiptServiceCode = 'INSERT_FAILED' | 'UPDATE_FAILED' | 'FETCH_FAILED' | '
 const RECEIPT_COLUMNS = 'id, host_id, paid_by, group_id, merchant_name, restaurant_name, website, currency_code, subtotal, tax_amount, service_charge, tip_amount, total_amount, image_url, image_path, status, settled_at, settled_by, created_at, claimable_subtotal_pence, service_charge_pence, discount_pence, grand_total_pence, variance_pence, table_headcount, service_split_mode, reconciliation_status, scanned_on, date_confidence, informational_vat_pence, service_assignment, service_party_size, service_claim_key';
 
 const CLAIM_COLUMNS = 'id, bill_id, bill_item_id, claimant_user_id, guest_session_id, claimant_display_name, claimed_ticks, allocated_pence, status';
+let receiptReadCacheEpoch = 0;
+
+export function clearReceiptReadCache(): void {
+  receiptReadCacheEpoch += 1;
+}
+
+registerSettlementCache(clearReceiptReadCache);
 
 type ReceiptTotalsUpdate = Partial<
   Pick<Receipt, 'subtotal' | 'tax_amount' | 'service_charge' | 'total_amount' | 'status' | 'merchant_name'> & {
@@ -97,7 +105,9 @@ export class ReceiptService {
 
       if (error) throw new ReceiptServiceError('INSERT_FAILED', error.message, error);
       if (!data) throw new ReceiptServiceError('INSERT_FAILED', 'The new receipt was not returned.');
-      return parseReceipt(data, 'INSERT_FAILED');
+      const created = parseReceipt(data, 'INSERT_FAILED');
+      emitSettlementChanged(created.id);
+      return created;
     } catch (caught) {
       throw logged('createEmptyReceipt', 'INSERT_FAILED', 'Could not create the receipt.', caught);
     }
@@ -125,7 +135,9 @@ export class ReceiptService {
       const { data, error } = await client.from('items').insert(rows).select();
 
       if (error) throw new ReceiptServiceError('INSERT_FAILED', error.message, error);
-      return parseItems(data, 'INSERT_FAILED');
+      const saved = parseItems(data, 'INSERT_FAILED');
+      emitSettlementChanged(id);
+      return saved;
     } catch (caught) {
       throw logged('addScannedItems', 'INSERT_FAILED', 'Could not save the scanned items.', caught);
     }
@@ -164,7 +176,9 @@ export class ReceiptService {
 
       if (error) throw new ReceiptServiceError('UPDATE_FAILED', error.message, error);
       if (!data) throw new ReceiptServiceError('UPDATE_FAILED', 'That receipt could not be found.');
-      return parseReceipt(data, 'UPDATE_FAILED');
+      const updated = parseReceipt(data, 'UPDATE_FAILED');
+      emitSettlementChanged(updated.id);
+      return updated;
     } catch (caught) {
       throw logged('updateReceiptTotals', 'UPDATE_FAILED', 'Could not update the receipt totals.', caught);
     }
@@ -447,6 +461,7 @@ export class ReceiptService {
         p_splits: payload,
       });
       if (error) throw new ReceiptServiceError('SAVE_FAILED', error.message, error);
+      emitSettlementChanged(id);
     } catch (caught) {
       throw logged('saveReceiptSplits', 'SAVE_FAILED', 'Could not save the split.', caught);
     }
@@ -470,7 +485,9 @@ export class ReceiptService {
       if (!row) {
         throw new ReceiptServiceError('SETTLE_FAILED', 'Could not update the receipt.');
       }
-      return parseReceipt(row, 'SETTLE_FAILED');
+      const saved = parseReceipt(row, 'SETTLE_FAILED');
+      emitSettlementChanged(saved.id);
+      return saved;
     } catch (caught) {
       if (caught instanceof ReceiptServiceError) throw caught;
       throw new ReceiptServiceError('SETTLE_FAILED', 'Could not update the receipt.', caught instanceof Error ? caught : null);

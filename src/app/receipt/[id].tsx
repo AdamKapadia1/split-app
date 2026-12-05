@@ -3,6 +3,7 @@ import * as Clipboard from 'expo-clipboard';
 import { Image } from 'expo-image';
 import * as Haptics from 'expo-haptics';
 import { Stack, useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
+import { useForegroundRefresh } from '@/hooks/useForegroundRefresh';
 import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, Linking, Modal, Pressable, RefreshControl, ScrollView, Share, StyleSheet, Text, TextInput, useWindowDimensions, View } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -20,6 +21,7 @@ import { billShareService, shareBillUrl, type SharedBill, BillShareServiceError 
 import { publicHostLabel } from '@/utils/hostAttribution';
 import { payoutService } from '@/services/PayoutService';
 import { receiptService } from '@/services/ReceiptService';
+import { subscribeSettlementChanged } from '@/services/settlementEvents';
 import { theme } from '@/theme/theme';
 import type { Item, Receipt, Split } from '@/types/database.types';
 import { mapErrorToUserMessage, mapSettlementNudgeError } from '@/utils/errorMapper';
@@ -46,6 +48,7 @@ import {
   deriveReceiptSettlementState,
   hostSelectedPenceFromFingerprint,
   receiptDetailSettlementInput,
+  resolveParticipantPaidStatus,
   resolvedLineTotalCents,
 } from '@/utils/receiptSettlementState';
 import { parseGBPToPence, penceToPounds } from '@/utils/manualBill';
@@ -369,6 +372,18 @@ export default function ReceiptLedgerScreen() {
       ledgerAlive.current = false;
     };
   }, [loadLedger, receiptId]));
+
+  useEffect(() => subscribeSettlementChanged(() => {
+    if (!receiptId) return;
+    ledgerAlive.current = true;
+    void loadLedger(receiptId, () => ledgerAlive.current);
+  }), [loadLedger, receiptId]);
+
+  useForegroundRefresh(() => {
+    if (!receiptId) return;
+    ledgerAlive.current = true;
+    void loadLedger(receiptId, () => ledgerAlive.current);
+  });
 
   const refreshShared = useCallback(() => {
     if (!receiptId) return;
@@ -798,7 +813,16 @@ export default function ReceiptLedgerScreen() {
       id: person.id,
       userId: person.userId,
       isHost: person.isHost,
-      isPaid: person.isPaid,
+      isPaid: resolveParticipantPaidStatus({
+        participantId: person.id,
+        userId: person.userId,
+        guestSessionId: person.guestSessionId,
+        isHost: person.isHost,
+        isPaid: person.isPaid,
+        paidAt: person.paidAt,
+        payerId: receipt.paid_by ?? receipt.host_id,
+        hostId: receipt.host_id,
+      }),
     })),
   }));
   const archived = Boolean(receipt.settled_at) || receipt.status === 'settled';
@@ -1340,6 +1364,16 @@ export default function ReceiptLedgerScreen() {
                   userId: person.userId,
                   isHost: person.isHost,
                 });
+                const guestPaid = resolveParticipantPaidStatus({
+                  participantId: person.id,
+                  userId: person.userId,
+                  guestSessionId: person.guestSessionId,
+                  isHost: person.isHost,
+                  isPaid: person.isPaid,
+                  paidAt: person.paidAt,
+                  payerId: receipt.paid_by ?? receipt.host_id,
+                  hostId: receipt.host_id,
+                });
                 const creditorId = paidById ?? receipt.host_id;
                 const showNudge = viewerIsHost
                   && !person.isHost
@@ -1358,8 +1392,8 @@ export default function ReceiptLedgerScreen() {
                         <Text style={styles.settlementAmount}>{formatPence(owed)}</Text>
                       </View>
                     </View>
-                    <View style={[styles.settlementPill, person.isPaid || person.isHost ? styles.settlementPillPaid : styles.settlementPillOwes]}>
-                      <Text style={styles.settlementPillText}>{person.isPaid || person.isHost ? 'Paid' : `Owes ${formatPence(owed)}`}</Text>
+                    <View style={[styles.settlementPill, guestPaid ? styles.settlementPillPaid : styles.settlementPillOwes]}>
+                      <Text style={styles.settlementPillText}>{guestPaid ? 'Paid' : `Owes ${formatPence(owed)}`}</Text>
                     </View>
                     {showNudge && person.userId ? (
                       <Pressable

@@ -9,6 +9,7 @@ import { logger } from '@/utils/logger';
 import { toMinorUnits } from '@/utils/money';
 import {
   parseStoredLine,
+  resolveParticipantPaidStatus,
   settlementFromStoredReceipt,
   type ReceiptSettlementState,
   type StoredSettlementLine,
@@ -25,6 +26,9 @@ export const SETTLEMENT_SPLIT_COLUMNS = 'receipt_id, user_id, amount_minor, item
 
 /** Active share claims. `bill_item_claims` is the share-link claim table. */
 export const SETTLEMENT_SHARE_CLAIM_COLUMNS = 'bill_id, bill_item_id, claimant_user_id, guest_session_id, claimed_ticks, allocated_pence, status';
+
+/** Guest payment rows. `status` is `confirmed` or `paid`. */
+export const SETTLEMENT_BILL_SETTLEMENT_COLUMNS = 'bill_id, claimant_user_id, guest_session_id, status';
 
 /** Header mirrors read by the settlement mapper. Zero values are not a bill total. */
 export const SETTLEMENT_HEADER_COLUMNS = 'total_amount, grand_total_pence, claimable_subtotal_pence, service_charge_pence, service_charge, tax_amount, tip_amount, discount_pence';
@@ -53,6 +57,7 @@ export type SettlementHydrationClient = {
   from: (table: string) => {
     select: (columns: string) => SettlementHydrationQuery;
   };
+  rpc?: (fn: string, args?: Record<string, unknown>) => PromiseLike<QueryResult>;
 };
 
 export type HydrateReceiptOptions = {
@@ -76,10 +81,11 @@ export async function hydrateReceiptsWithSettlementState(
     const id = text((row as { id?: unknown }).id);
     return id ? [id] : [];
   });
-  const [linesByReceipt, splitsByReceipt, sharesByReceipt] = await Promise.all([
+  const [linesByReceipt, splitsByReceipt, sharesByReceipt, paidByReceipt] = await Promise.all([
     loadLines(client, ids, options),
     loadSplits(client, ids, options),
     loadShareClaims(client, ids, options),
+    loadPaidParticipantKeys(client, ids, options),
   ]);
 
   const hydrated = new Map<string, HydratedReceipt>();
@@ -91,7 +97,19 @@ export async function hydrateReceiptsWithSettlementState(
     const payerId = text(record.paid_by) || text(record.paidBy) || hostId;
     const lines = linesByReceipt.get(id) ?? [];
     const splits = splitsByReceipt.get(id) ?? [];
-    const shareClaims = sharesByReceipt.get(id) ?? [];
+    const paidKeys = paidByReceipt.get(id);
+    const shareClaims = (sharesByReceipt.get(id) ?? []).map((claim) => ({
+      ...claim,
+      paid: resolveParticipantPaidStatus({
+        participantId: claim.participantId,
+        userId: claim.participantId.startsWith('guest:') ? null : claim.participantId,
+        guestSessionId: claim.participantId.startsWith('guest:') ? claim.participantId.slice('guest:'.length) : null,
+        isPaid: claim.paid || paidKeys?.has(claim.participantId) === true,
+        status: claim.paid ? 'paid' : 'claimed',
+        payerId,
+        hostId,
+      }),
+    }));
     hydrated.set(id, {
       lines,
       splits,
@@ -179,11 +197,99 @@ async function loadShareClaims(
       itemId,
       participantId,
       ticks,
-      paid: status === 'paid',
+      paid: resolveParticipantPaidStatus({
+        participantId,
+        userId: userId || null,
+        guestSessionId: guestId || null,
+        status,
+        payerId: null,
+        hostId: null,
+      }),
     });
     claims.set(receiptId, list);
   }
   return claims;
+}
+
+const PAID_LOOKUP_CONCURRENCY = 6;
+
+/**
+ * People already marked paid. `receipt_share_participants` is not selectable by
+ * the signed-in role; `get_receipt_ledger_summary` returns each participant's
+ * `paid` flag (`is_host`, `is_paid`, or a fully paid claim). `bill_settlements`
+ * status `paid` is included from the granted table.
+ */
+async function loadPaidParticipantKeys(
+  client: SettlementHydrationClient,
+  receiptIds: readonly string[],
+  options: HydrateReceiptOptions | undefined,
+): Promise<Map<string, Set<string>>> {
+  const paid = new Map<string, Set<string>>();
+  const remember = (receiptId: string, ...ids: (string | null | undefined)[]) => {
+    const keys = paid.get(receiptId) ?? new Set<string>();
+    for (const id of ids) {
+      const value = text(id);
+      if (value) keys.add(value);
+    }
+    if (keys.size > 0) paid.set(receiptId, keys);
+  };
+
+  const settlementRows = await loadChunks(
+    client,
+    'bill_settlements',
+    SETTLEMENT_BILL_SETTLEMENT_COLUMNS,
+    'bill_id',
+    receiptIds,
+    options,
+    'BILL_SETTLEMENTS_FAILED',
+  );
+  for (const entry of settlementRows) {
+    if (!entry || typeof entry !== 'object') continue;
+    const row = entry as Record<string, unknown>;
+    const receiptId = text(row.bill_id);
+    if (!receiptId) continue;
+    const userId = text(row.claimant_user_id);
+    const guestId = text(row.guest_session_id);
+    if (!resolveParticipantPaidStatus({
+      participantId: userId || (guestId ? `guest:${guestId}` : ''),
+      userId: userId || null,
+      guestSessionId: guestId || null,
+      status: text(row.status),
+    })) continue;
+    remember(receiptId, userId, guestId ? `guest:${guestId}` : '');
+  }
+
+  if (typeof client.rpc !== 'function') return paid;
+  const ids = receiptIds.filter((id) => id.trim().length > 0);
+  for (let index = 0; index < ids.length; index += PAID_LOOKUP_CONCURRENCY) {
+    if (options?.isAbandoned?.() || options?.signal?.aborted) return paid;
+    const chunk = ids.slice(index, index + PAID_LOOKUP_CONCURRENCY);
+    await Promise.all(chunk.map(async (receiptId) => {
+      try {
+        const result = readResult(await client.rpc!('get_receipt_ledger_summary', {
+          p_receipt_id: receiptId,
+          p_share_token: null,
+        }));
+        if (result.error) throw result.error;
+        const payload = result.data;
+        if (!payload || typeof payload !== 'object') return;
+        const participants = (payload as { participants?: unknown }).participants;
+        if (!Array.isArray(participants)) return;
+        for (const person of participants) {
+          if (!person || typeof person !== 'object') continue;
+          const row = person as Record<string, unknown>;
+          if (row.paid !== true) continue;
+          const userId = text(row.user_id);
+          const guestId = text(row.guest_session_id);
+          remember(receiptId, text(row.id), userId, guestId ? `guest:${guestId}` : '');
+        }
+      } catch (error) {
+        if (options?.signal?.aborted || options?.isAbandoned?.()) return;
+        logger.error('settlement-hydration', { operation: 'PAID_STATUS_FAILED', error });
+      }
+    }));
+  }
+  return paid;
 }
 
 async function loadChunks(

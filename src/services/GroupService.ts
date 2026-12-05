@@ -19,6 +19,7 @@ import {
   type ReceiptSettlementState,
 } from '@/utils/receiptSettlementState';
 import { hydrateReceiptsWithSettlementState, SETTLEMENT_SPLIT_COLUMNS, type HydratedReceipt, type SettlementHydrationClient } from '@/services/receiptSettlementHydration';
+import { registerSettlementCache } from '@/services/settlementEvents';
 import {
   deriveGroupLedgerStatus,
   type GroupLedgerReceiptInput,
@@ -360,6 +361,14 @@ class GroupService {
 }
 
 export const groupService = new GroupService();
+
+let groupReadCacheEpoch = 0;
+
+export function clearGroupReadCache(): void {
+  groupReadCacheEpoch += 1;
+}
+
+registerSettlementCache(clearGroupReadCache);
 
 type GroupListListener = () => void;
 
