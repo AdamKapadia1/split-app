@@ -2,8 +2,9 @@ import { mapErrorToUserMessage } from '@/utils/errorMapper';
 import { classifyTelemetry } from '@/utils/errorClassification';
 import { logger } from '@/utils/logger';
 import { toMinorUnits } from '@/utils/money';
-import { parseStoredLine, settlementFromStoredReceipt, type ReceiptSettlementState, type StoredSettlementLine } from '@/utils/receiptSettlementState';
 import { NUDGE_COOLDOWN_MS } from '@/utils/notifications';
+import { hydrateReceiptsWithSettlementState, SETTLEMENT_HEADER_COLUMNS, type SettlementHydrationClient } from '@/services/receiptSettlementHydration';
+import { settlementFromStoredReceipt, type ReceiptSettlementState } from '@/utils/receiptSettlementState';
 
 const HOME_RECEIPT_LIMIT = 1000;
 const CHUNK = 80;
@@ -51,13 +52,6 @@ type ReceiptRow = {
   totalMinor: number;
   settled: boolean;
   createdAt: string;
-};
-
-type SplitRow = {
-  receiptId: string;
-  userId: string;
-  amountPence: number;
-  itemIds: string[];
 };
 
 type QueryResult = { data: unknown; error: unknown };
@@ -138,7 +132,7 @@ export async function fetchHomeFeed(options?: HomeFeedRequestOptions): Promise<H
     operation = OP.receipts;
     const receiptsQuery = client
       .from('receipts')
-      .select('id, host_id, paid_by, group_id, merchant_name, restaurant_name, total_amount, status, settled_at, created_at')
+      .select(`id, host_id, paid_by, group_id, merchant_name, restaurant_name, status, settled_at, created_at, ${SETTLEMENT_HEADER_COLUMNS}`)
       .order('created_at', { ascending: false })
       .order('id', { ascending: false })
       .limit(HOME_RECEIPT_LIMIT);
@@ -158,12 +152,13 @@ export async function fetchHomeFeed(options?: HomeFeedRequestOptions): Promise<H
     if (groupsPayload.error) reportFailure(OP.groups, groupsPayload.error, false);
 
     operation = OP.splits;
-    const receiptIds = receipts.flatMap((receipt) => (typeof receipt?.id === 'string' && receipt.id ? [receipt.id] : []));
-    const [splits, linesByReceipt] = await Promise.all([
-      loadSplits(client, receiptIds, options),
-      loadLines(client, receiptIds, options),
-    ]);
+    const hydrated = await hydrateReceiptsWithSettlementState(
+      client as SettlementHydrationClient,
+      Array.isArray(receiptsPayload.data) ? receiptsPayload.data : [],
+      { isAbandoned: () => isAbandoned(options) },
+    );
     if (isAbandoned(options)) return [];
+    const splits = [...hydrated.values()].flatMap((row) => row.splits);
 
     const profileIds = new Set<string>();
     for (const receipt of receipts) {
@@ -207,21 +202,11 @@ export async function fetchHomeFeed(options?: HomeFeedRequestOptions): Promise<H
         restaurantName: receipt.restaurantName,
         groupId: receipt.groupId,
         groupName: receipt.groupId ? groupNames.get(receipt.groupId) ?? null : null,
-        totalMinor: Number.isFinite(receipt.totalMinor) ? receipt.totalMinor : 0,
+        totalMinor: displayMinor(hydrated.get(receipt.id)?.settlement.totalPence, receipt.totalMinor),
         settled: receipt.settled,
         createdAt: receipt.createdAt,
         shares: sharesByReceipt.get(receipt.id) ?? [],
-        settlement: settlementFromStoredReceipt({
-          totalAmount: 0,
-          grandTotalPence: receipt.totalMinor,
-          hostId: receipt.hostId,
-          payerId: receipt.paidBy || receipt.hostId,
-          payerName: names.get(receipt.paidBy || receipt.hostId) || 'Host',
-          items: linesByReceipt.get(receipt.id) ?? [],
-          claims: splits
-            .filter((split) => split?.receiptId === receipt.id)
-            .map((split) => ({ userId: split.userId, itemIds: split.itemIds })),
-        }),
+        settlement: hydrated.get(receipt.id)?.settlement ?? emptySettlement(receipt.hostId, receipt.paidBy),
       }];
     });
   } catch (error) {
@@ -254,23 +239,6 @@ function readUserId(sessionData: unknown): string {
   if (!user || typeof user !== 'object') return '';
   const id = (user as { id?: unknown }).id;
   return typeof id === 'string' ? id.trim() : '';
-}
-
-async function loadSplits(
-  client: HomeFeedClient,
-  receiptIds: readonly string[],
-  options: HomeFeedRequestOptions | undefined,
-): Promise<SplitRow[]> {
-  const rows: SplitRow[] = [];
-  const ids = receiptIds.filter((id) => typeof id === 'string' && id.trim());
-  for (let index = 0; index < ids.length; index += CHUNK) {
-    if (isAbandoned(options)) return rows;
-    const chunk = ids.slice(index, index + CHUNK);
-    const { data, error } = readResult(await client.from('receipt_splits').select('receipt_id, user_id, amount_minor, item_ids').in('receipt_id', chunk));
-    if (error) throw error;
-    rows.push(...parseSplits(data));
-  }
-  return rows;
 }
 
 async function loadNames(
@@ -360,55 +328,6 @@ function parseReceipt(value: unknown): ReceiptRow | null {
   };
 }
 
-function parseSplits(value: unknown): SplitRow[] {
-  if (!Array.isArray(value)) return [];
-  const rows: SplitRow[] = [];
-  for (const entry of value) {
-    if (!entry || typeof entry !== 'object') continue;
-    const row = entry as Record<string, unknown>;
-    const receiptId = text(row.receipt_id);
-    const userId = text(row.user_id);
-    const amountPence = readPence(row.amount_minor);
-    if (!receiptId || !userId || amountPence === null) continue;
-    const itemIds = Array.isArray(row.item_ids)
-      ? row.item_ids.filter((itemId): itemId is string => typeof itemId === 'string' && itemId.length > 0)
-      : [];
-    rows.push({ receiptId, userId, amountPence, itemIds });
-  }
-  return rows;
-}
-
-async function loadLines(
-  client: HomeFeedClient,
-  receiptIds: readonly string[],
-  options: HomeFeedRequestOptions | undefined,
-): Promise<Map<string, StoredSettlementLine[]>> {
-  const lines = new Map<string, StoredSettlementLine[]>();
-  const ids = receiptIds.filter((id) => typeof id === 'string' && id.trim());
-  try {
-    for (let index = 0; index < ids.length; index += CHUNK) {
-      if (isAbandoned(options)) return lines;
-      const chunk = ids.slice(index, index + CHUNK);
-      const { data, error } = readResult(await client
-        .from('items')
-        .select('id, receipt_id, price, quantity, line_total_pence, total_ticks, claimed_ticks, split_mode')
-        .in('receipt_id', chunk));
-      if (error) throw error;
-      if (!Array.isArray(data)) continue;
-      for (const entry of data) {
-        const line = parseStoredLine(entry);
-        if (!line) continue;
-        const list = lines.get(line.receiptId) ?? [];
-        list.push(line);
-        lines.set(line.receiptId, list);
-      }
-    }
-  } catch (error) {
-    if (!isAbandoned(options)) reportFailure(OP.receipts, error, false);
-  }
-  return lines;
-}
-
 function parseNames(value: unknown, idKey: string, nameKey: string): Map<string, string> {
   const names = new Map<string, string>();
   if (!Array.isArray(value)) return names;
@@ -422,13 +341,21 @@ function parseNames(value: unknown, idKey: string, nameKey: string): Map<string,
   return names;
 }
 
-function readPence(value: unknown): number | null {
-  if (typeof value === 'number' && Number.isInteger(value) && value >= 0) return value;
-  if (typeof value === 'string' && /^\d+$/.test(value)) {
-    const parsed = Number(value);
-    if (Number.isSafeInteger(parsed)) return parsed;
-  }
-  return null;
+function displayMinor(settlementPence: number | undefined, storedMinor: number): number {
+  if (typeof settlementPence === 'number' && settlementPence > 0) return settlementPence;
+  return Number.isFinite(storedMinor) ? storedMinor : 0;
+}
+
+function emptySettlement(hostId: string, paidBy: string | null): ReceiptSettlementState {
+  return settlementFromStoredReceipt({
+    totalAmount: 0,
+    grandTotalPence: 0,
+    hostId,
+    payerId: paidBy || hostId,
+    payerName: 'Host',
+    items: [],
+    claims: [],
+  });
 }
 
 function readTotalMinor(value: unknown): number {

@@ -35,6 +35,15 @@ export type SettlementItemInput = {
 
 export type DeriveReceiptSettlementInput = {
   totalCents: number;
+  /**
+   * Stored mirror only. Zero or null never replaces a positive line-item sum,
+   * and it is not a bill total on its own when line items are missing.
+   */
+  claimableSubtotalPence?: number | null;
+  serviceChargePence?: number | null;
+  taxPence?: number | null;
+  tipPence?: number | null;
+  discountPence?: number | null;
   payerName?: string;
   payerId?: string | null;
   items: readonly SettlementItemInput[];
@@ -132,10 +141,23 @@ export function resolvedLineTotalCents(
 }
 
 export function deriveReceiptSettlementState(input: DeriveReceiptSettlementInput): ReceiptSettlementState {
-  const totalCents = nonNegative(input.totalCents);
   const payerName = input.payerName?.trim() || 'Host';
   const payerId = input.payerId ?? null;
   const lines = (input.items ?? []).filter((item) => item.complimentary !== true);
+  const lineItemsSumPence = lines.reduce((sum, item) => sum + nonNegative(item.lineTotalCents), 0);
+  const netCharges = nonNegative(input.serviceChargePence ?? 0)
+    + nonNegative(input.taxPence ?? 0)
+    + nonNegative(input.tipPence ?? 0)
+    - nonNegative(input.discountPence ?? 0);
+  let totalCents = nonNegative(input.totalCents);
+  // A stored 0 (total, grand, or claimable mirror) must not erase open lines.
+  if (totalCents <= 0 && lineItemsSumPence > 0) {
+    const lifted = lineItemsSumPence + netCharges;
+    totalCents = lifted > 0 ? lifted : lineItemsSumPence;
+  } else if (totalCents <= 0) {
+    const claimable = nonNegative(input.claimableSubtotalPence ?? 0);
+    if (claimable > 0) totalCents = Math.max(0, claimable + netCharges);
+  }
   const buckets = lines.map((item) => itemBuckets(item, payerId));
 
   let host = 0;
@@ -418,6 +440,15 @@ export type StoredSettlementClaim = {
   paid?: boolean;
 };
 
+/** One active `bill_item_claims` row. Partial ticks stay partial. */
+export type StoredShareClaim = {
+  itemId: string;
+  participantId: string;
+  ticks: number;
+  isHost?: boolean;
+  paid?: boolean;
+};
+
 export function deriveGroupSettlementState(receiptStates: readonly ReceiptSettlementState[] | null | undefined): GroupSettlementState {
   const rows = Array.isArray(receiptStates) ? receiptStates : [];
   let totalSpendPence = 0;
@@ -499,6 +530,61 @@ export function historyReceiptBadge(state: ReceiptSettlementState): HistoryBadge
   return { label: 'Unclaimed', tone: 'unclaimed' };
 }
 
+/** Home recent splits. A receipt with no loaded lines stays here: it is not settled. */
+export function recentOpenSplits<T extends { settlement: { isSettled: boolean } }>(
+  receipts: readonly T[] | null | undefined,
+  limit = 3,
+): T[] {
+  const rows = Array.isArray(receipts) ? receipts : [];
+  const cap = Number.isInteger(limit) && limit > 0 ? limit : 3;
+  return rows.filter((receipt) => receipt?.settlement?.isSettled !== true).slice(0, cap);
+}
+
+export type HomeSettlementHero = {
+  allSettled: boolean;
+  openSplitCount: number;
+  unclaimedPence: number;
+  unpaidGuestPence: number;
+  amountLeftPence: number;
+  statusLabel: string;
+  caption: string;
+};
+
+/**
+ * Home hero. A £0 guest-share net is not "all settled" while any bill still
+ * has unclaimed items or an unpaid guest.
+ */
+export function deriveHomeSettlementHero(
+  states: readonly ReceiptSettlementState[] | null | undefined,
+): HomeSettlementHero {
+  const rows = Array.isArray(states) ? states : [];
+  const open = rows.filter((row) => row?.isSettled !== true);
+  const unclaimedPence = open.reduce((sum, row) => sum + nonNegative(row.unclaimedPence), 0);
+  const unpaidGuestPence = open.reduce((sum, row) => sum + nonNegative(row.unpaidGuestPence), 0);
+  const amountLeftPence = unclaimedPence + unpaidGuestPence;
+  const allSettled = open.length === 0 && amountLeftPence === 0;
+  const openSplitCount = open.length;
+  let statusLabel = 'ALL SETTLED UP';
+  if (!allSettled) {
+    statusLabel = openSplitCount === 1 ? '1 OPEN SPLIT' : `${openSplitCount} OPEN SPLITS`;
+  }
+  const captionParts: string[] = [];
+  if (unclaimedPence > 0) captionParts.push(`${formatPence(unclaimedPence)} unclaimed`);
+  if (unpaidGuestPence > 0) captionParts.push(`${formatPence(unpaidGuestPence)} owed`);
+  const caption = allSettled
+    ? 'All settled up'
+    : captionParts.join(' · ') || (openSplitCount === 1 ? '1 open split' : `${openSplitCount} open splits`);
+  return {
+    allSettled,
+    openSplitCount,
+    unclaimedPence,
+    unpaidGuestPence,
+    amountLeftPence,
+    statusLabel,
+    caption,
+  };
+}
+
 /** Single hero label. `All settled up` is reserved for a group with nothing left. */
 export function groupSettlementLabel(group: GroupSettlementState): string {
   if (group.groupStatus === 'empty') return 'No bills yet';
@@ -559,62 +645,169 @@ export function confirmPhaseFromFingerprint(input: {
 }
 
 /**
- * Receipts outside the detail screen: line items plus split item ids.
- * Empty splits do not settle a bill that still has unclaimed lines.
+ * List-screen settlement. Line ticks win over a host split that merely lists
+ * item ids: `claimed_ticks === 0` leaves the line unclaimed. Share-link claims
+ * (`bill_item_claims`) and guest splits are merged into the same buckets.
+ * A zero header falls through to the line items inside `deriveReceiptSettlementState`.
  */
 export function settlementFromStoredReceipt(input: {
   totalAmount: number;
   grandTotalPence?: number | null;
+  claimableSubtotalPence?: number | null;
+  serviceChargePence?: number | null;
+  taxPence?: number | null;
+  tipPence?: number | null;
+  discountPence?: number | null;
   hostId: string | null;
   payerId?: string | null;
   payerName?: string;
   items: readonly StoredSettlementLine[];
   claims?: readonly StoredSettlementClaim[];
+  shareClaims?: readonly StoredShareClaim[];
 }): ReceiptSettlementState {
   const payerId = input.payerId || input.hostId;
-  const assignees: Record<string, string[]> = {};
-  const paidGuests: DetailParticipant[] = [];
+  const assigneesByItem = new Map<string, { userId: string; paid: boolean }[]>();
   for (const claim of input.claims ?? []) {
     const userId = claim.userId.trim();
     if (!userId) continue;
-    if (claim.paid === true && userId !== payerId && userId !== input.hostId) {
-      paidGuests.push({ id: userId, userId, isHost: false, isPaid: true });
-    }
     for (const itemId of claim.itemIds ?? []) {
       if (!itemId) continue;
-      const list = assignees[itemId] ?? [];
-      if (!list.includes(userId)) list.push(userId);
-      assignees[itemId] = list;
+      const list = assigneesByItem.get(itemId) ?? [];
+      if (!list.some((row) => row.userId === userId)) list.push({ userId, paid: claim.paid === true });
+      assigneesByItem.set(itemId, list);
     }
   }
-  const hostSelected = new Set<string>();
-  for (const [itemId, users] of Object.entries(assignees)) {
-    if (users.some((userId) => userId === payerId || userId === input.hostId)) hostSelected.add(itemId);
+  const sharesByItem = new Map<string, StoredShareClaim[]>();
+  for (const share of input.shareClaims ?? []) {
+    const itemId = share.itemId.trim();
+    const participantId = share.participantId.trim();
+    if (!itemId || !participantId || nonNegative(share.ticks) <= 0) continue;
+    const list = sharesByItem.get(itemId) ?? [];
+    list.push(share);
+    sharesByItem.set(itemId, list);
   }
+
+  const items: SettlementItemInput[] = [];
   for (const item of input.items) {
-    const claimed = nonNegative(item.claimedTicks ?? 0);
-    if (claimed > 0 && (assignees[item.id] ?? []).length === 0) hostSelected.add(item.id);
-  }
-  return deriveReceiptSettlementState(receiptDetailSettlementInput({
-    totalAmount: input.totalAmount,
-    grandTotalPence: input.grandTotalPence,
-    payerName: input.payerName ?? 'Host',
-    hostId: input.hostId,
-    payerId,
-    viewerIsHost: true,
-    hostSelectedIds: [...hostSelected],
-    assigneesByItemId: assignees,
-    sharedItems: [],
-    participants: paidGuests,
-    items: input.items.map((item) => ({
+    if (item.splitMode === 'complimentary') continue;
+    const quantity = Math.max(1, Math.trunc(item.quantity) || 1);
+    const totalTicks = item.totalTicks != null && item.totalTicks > 0
+      ? Math.trunc(item.totalTicks)
+      : quantity * TICKS_PER_UNIT;
+    const claims = claimsForStoredLine({
+      totalTicks,
+      claimedTicks: item.claimedTicks,
+      payerId,
+      hostId: input.hostId,
+      assignees: assigneesByItem.get(item.id) ?? [],
+      shares: sharesByItem.get(item.id) ?? [],
+    });
+    items.push({
       id: item.id,
       lineTotalCents: resolvedLineTotalCents(item.lineTotalPence, item.price, item.quantity),
-      quantity: item.quantity,
-      totalTicks: item.totalTicks,
-      claimedTicks: item.claimedTicks,
-      splitMode: item.splitMode,
-    })),
-  }));
+      totalTicks,
+      claims,
+    });
+  }
+
+  return deriveReceiptSettlementState({
+    totalCents: settlementTotalCents(input.totalAmount, input.grandTotalPence),
+    claimableSubtotalPence: input.claimableSubtotalPence,
+    serviceChargePence: input.serviceChargePence,
+    taxPence: input.taxPence,
+    tipPence: input.tipPence,
+    discountPence: input.discountPence,
+    payerName: input.payerName ?? 'Host',
+    payerId,
+    items,
+  });
+}
+
+function claimsForStoredLine(input: {
+  totalTicks: number;
+  claimedTicks: number | null;
+  payerId: string | null;
+  hostId: string | null;
+  assignees: readonly { userId: string; paid: boolean }[];
+  shares: readonly StoredShareClaim[];
+}): SettlementClaimInput[] {
+  const totalTicks = Math.max(1, input.totalTicks);
+  if (input.shares.length > 0) {
+    const claims = shareClaimsToInput(input.shares, totalTicks, input.payerId, input.hostId);
+    const used = claims.reduce((sum, claim) => sum + nonNegative(claim.ticks ?? 0), 0);
+    const stored = input.claimedTicks == null ? used : Math.max(0, Math.trunc(input.claimedTicks));
+    const room = Math.min(Math.max(0, totalTicks - used), Math.max(0, stored - used));
+    if (room > 0 && !claims.some((claim) => claim.isHost === true)) {
+      claims.push(hostTickClaim(input.payerId, input.hostId, room));
+    }
+    return claims;
+  }
+
+  // Tick column present (including 0): item ids do not invent a full claim.
+  if (input.claimedTicks != null) {
+    const budget = Math.min(totalTicks, Math.max(0, Math.trunc(input.claimedTicks)));
+    if (budget <= 0) return [];
+    if (input.assignees.length === 0) return [hostTickClaim(input.payerId, input.hostId, budget)];
+    return splitTicks(budget, input.assignees.map((row) => row.userId)).map((part) => (
+      assigneeTickClaim(part, input.assignees, input.payerId, input.hostId)
+    ));
+  }
+
+  if (input.assignees.length === 0) return [];
+  return splitTicks(totalTicks, input.assignees.map((row) => row.userId)).map((part) => (
+    assigneeTickClaim(part, input.assignees, input.payerId, input.hostId)
+  ));
+}
+
+function shareClaimsToInput(
+  shares: readonly StoredShareClaim[],
+  totalTicks: number,
+  payerId: string | null,
+  hostId: string | null,
+): SettlementClaimInput[] {
+  let left = totalTicks;
+  const claims: SettlementClaimInput[] = [];
+  for (const share of shares) {
+    if (left <= 0) break;
+    const participantId = share.participantId.trim();
+    if (!participantId) continue;
+    const ticks = Math.min(left, nonNegative(share.ticks));
+    if (ticks <= 0) continue;
+    left -= ticks;
+    const isHost = share.isHost === true || participantId === payerId || participantId === hostId;
+    claims.push({
+      participantId,
+      isHost,
+      ticks,
+      status: isHost || share.paid === true ? 'paid' : 'claimed',
+    });
+  }
+  return claims;
+}
+
+function hostTickClaim(payerId: string | null, hostId: string | null, ticks: number): SettlementClaimInput {
+  return {
+    participantId: payerId || hostId || 'host',
+    isHost: true,
+    ticks,
+    status: 'paid',
+  };
+}
+
+function assigneeTickClaim(
+  part: { id: string; ticks: number },
+  assignees: readonly { userId: string; paid: boolean }[],
+  payerId: string | null,
+  hostId: string | null,
+): SettlementClaimInput {
+  const isHost = part.id === payerId || part.id === hostId;
+  const paid = isHost || assignees.some((row) => row.userId === part.id && row.paid);
+  return {
+    participantId: part.id,
+    isHost,
+    ticks: part.ticks,
+    status: paid ? 'paid' : 'claimed',
+  };
 }
 
 export function parseStoredLine(value: unknown): StoredSettlementLine | null {
@@ -958,6 +1151,7 @@ function settlementStatus(input: {
   unpaidGuestCents: number;
   amountLeftCents: number;
 }): ReceiptSettlementStatus {
+  // No loaded lines can never be settled, even when every money bucket is 0.
   const allSettled = input.totalItemsCount > 0
     && input.claimedItemsCount === input.totalItemsCount
     && input.unclaimedCents === 0

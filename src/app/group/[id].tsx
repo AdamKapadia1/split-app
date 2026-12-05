@@ -27,8 +27,8 @@ import { mapErrorToUserMessage } from '@/utils/errorMapper';
 import { logger } from '@/utils/logger';
 import { formatPence, toMinorUnits } from '@/utils/money';
 import { maskPhoneNumber } from '@/utils/phone';
-import { deriveGroupSettlementState, groupSettlementLabel, historyReceiptBadge, settlementFromStoredReceipt, type GroupSettlementState, type ReceiptSettlementState, type StoredSettlementLine } from '@/utils/receiptSettlementState';
-import { calculateNetBalances, deriveGroupLedgerStatus, latestZeroBalanceAt, partitionGroupReceipts, simplifyDebts, type GroupLedgerStatus, type SimplifiedTransfer } from '@/utils/settlements';
+import { deriveGroupSettlementState, groupSettlementLabel, historyReceiptBadge, type GroupSettlementState, type ReceiptSettlementState } from '@/utils/receiptSettlementState';
+import { calculateNetBalances, deriveGroupLedgerStatus, simplifyDebts, type GroupLedgerStatus, type SimplifiedTransfer } from '@/utils/settlements';
 
 type GroupReceipt = Receipt & {
   restaurant_name?: string | null;
@@ -74,6 +74,11 @@ function receiptName(receipt: GroupReceipt | null | undefined) {
 
 function receiptWhen(iso: unknown) {
   return formatReceiptDate(iso, { day: 'numeric', month: 'short', year: 'numeric' });
+}
+
+function receiptAmountMinor(receipt: GroupReceipt, state: ReceiptSettlementState | undefined) {
+  if (state && state.totalPence > 0) return state.totalPence;
+  return toMinorUnits(Number(receipt.total_amount || 0));
 }
 
 function rowsOf<T>(value: readonly T[] | null | undefined): T[] {
@@ -134,7 +139,7 @@ export default function GroupLedgerScreen() {
   const [groupName, setGroupName] = useState('Group');
   const [createdBy, setCreatedBy] = useState<string | null>(null);
   const [receipts, setReceipts] = useState<GroupReceipt[]>([]);
-  const [lineItems, setLineItems] = useState<StoredSettlementLine[]>([]);
+  const [receiptSettlements, setReceiptSettlements] = useState<Record<string, ReceiptSettlementState>>({});
   const [splits, setSplits] = useState<ReceiptSplit[]>([]);
   const [settlements, setSettlements] = useState<Settlement[]>([]);
   const [members, setMembers] = useState<GroupMemberProfile[]>([]);
@@ -173,7 +178,7 @@ export default function GroupLedgerScreen() {
     if (!groupId || !GROUP_ID.test(groupId)) {
       setMissing(true);
       setReceipts([]);
-      setLineItems([]);
+      setReceiptSettlements({});
       setSplits([]);
       setSettlements([]);
       setMembers([]);
@@ -185,7 +190,7 @@ export default function GroupLedgerScreen() {
     if (!supabase) {
       setMissing(true);
       setReceipts([]);
-      setLineItems([]);
+      setReceiptSettlements({});
       setSplits([]);
       setSettlements([]);
       setMembers([]);
@@ -214,7 +219,7 @@ export default function GroupLedgerScreen() {
       if (!groupResult.data) {
         setMissing(true);
         setReceipts([]);
-        setLineItems([]);
+        setReceiptSettlements({});
         setSplits([]);
         setSettlements([]);
         setMembers([]);
@@ -225,7 +230,7 @@ export default function GroupLedgerScreen() {
       setGroupName(typeof groupResult.data.name === 'string' && groupResult.data.name.trim() ? groupResult.data.name : 'Group');
       setCreatedBy(typeof groupResult.data.created_by === 'string' ? groupResult.data.created_by : null);
       setReceipts(ledger.receipts as GroupReceipt[]);
-      setLineItems(ledger.items);
+      setReceiptSettlements(ledger.settlementByReceiptId);
       setSplits(ledger.splits);
       setSettlements(ledger.settlements);
       setMembers(memberList);
@@ -264,33 +269,16 @@ export default function GroupLedgerScreen() {
 
   const spent = rowsOf(receipts).reduce((sum, receipt) => sum + Number(receipt?.total_amount || 0), 0);
   const totalSpendMinor = toMinorUnits(spent);
-  const splitReceiptIds = useMemo(() => new Set(rowsOf(splits).map((split) => split.receipt_id)), [splits]);
-  const lastSettledAt = useMemo(
-    () => latestZeroBalanceAt(
-      rowsOf(receipts).map((receipt) => ({
-        id: receipt.id,
-        paid_by: receipt.paid_by ?? null,
-        created_at: receipt.created_at,
-      })),
-      rowsOf(splits).map((split) => ({
-        receipt_id: split.receipt_id,
-        user_id: split.user_id,
-        amount_minor: split.amount_minor,
-      })),
-      rowsOf(settlements).map((settlement) => ({
-        from_user_id: settlement.from_user_id,
-        to_user_id: settlement.to_user_id,
-        amount_minor: settlement.amount_minor,
-        voided_at: settlement.voided_at,
-        created_at: settlement.created_at,
-      })),
-    ),
-    [receipts, splits, settlements],
-  );
-  const { activeReceipts, settledReceipts } = useMemo(
-    () => partitionGroupReceipts(receipts, splitReceiptIds, lastSettledAt),
-    [lastSettledAt, receipts, splitReceiptIds],
-  );
+  const settlementByReceipt = useMemo(() => new Map(Object.entries(receiptSettlements)), [receiptSettlements]);
+  const { activeReceipts, settledReceipts } = useMemo(() => {
+    const active: GroupReceipt[] = [];
+    const settled: GroupReceipt[] = [];
+    for (const receipt of rowsOf(receipts)) {
+      if (settlementByReceipt.get(receipt.id)?.isSettled === true) settled.push(receipt);
+      else active.push(receipt);
+    }
+    return { activeReceipts: active, settledReceipts: settled };
+  }, [receipts, settlementByReceipt]);
   const memberIds = useMemo(() => {
     const ids = rowsOf(members).map((member) => member.userId);
     if (viewerId && !ids.includes(viewerId)) ids.push(viewerId);
@@ -319,23 +307,6 @@ export default function GroupLedgerScreen() {
     }
   }, [receipts, splits, settlements, memberIds]);
   const transfers = useMemo(() => simplifyDebts(balances), [balances]);
-  const settlementByReceipt = useMemo(() => {
-    const map = new Map<string, ReceiptSettlementState>();
-    for (const receipt of rowsOf(receipts)) {
-      map.set(receipt.id, settlementFromStoredReceipt({
-        totalAmount: Number(receipt.total_amount || 0),
-        grandTotalPence: receipt.grand_total_pence,
-        hostId: receipt.host_id,
-        payerId: receipt.paid_by ?? receipt.host_id,
-        payerName: 'Host',
-        items: lineItems.filter((line) => line.receiptId === receipt.id),
-        claims: rowsOf(splits)
-          .filter((split) => split.receipt_id === receipt.id)
-          .map((split) => ({ userId: split.user_id, itemIds: split.item_ids })),
-      }));
-    }
-    return map;
-  }, [lineItems, receipts, splits]);
   const groupSettlement = useMemo(
     () => deriveGroupSettlementState([...settlementByReceipt.values()]),
     [settlementByReceipt],
@@ -380,7 +351,6 @@ export default function GroupLedgerScreen() {
     }
   }, [memberIds, receipts, settlements, splits, viewerId]);
   const personalStanding = useMemo(() => {
-    const settledIds = new Set(settledReceipts.map((receipt) => receipt.id));
     const names = new Map(rowsOf(members).map((member) => [member.userId, member.fullName]));
     return computeGroupNetBalance(rowsOf(receipts).map((receipt) => {
       const creditorId = receipt.paid_by?.trim() || receipt.host_id;
@@ -391,7 +361,7 @@ export default function GroupLedgerScreen() {
         creditorName: names.get(creditorId) ?? 'Someone',
         merchantName: receipt.merchant_name,
         createdAt: receipt.created_at,
-        settled: settledIds.has(receipt.id) || receipt.settled_at != null || receipt.status === 'settled',
+        settled: settlementByReceipt.get(receipt.id)?.isSettled === true,
         shares: splits
           .filter((split) => split.receipt_id === receipt.id)
           .map((split) => ({
@@ -401,7 +371,7 @@ export default function GroupLedgerScreen() {
           })),
       };
     }), viewerId);
-  }, [members, receipts, settledReceipts, splits, viewerId]);
+  }, [members, receipts, settlementByReceipt, splits, viewerId]);
   const totalHistoryCount = useMemo(
     () => settlements.length + settledReceipts.length,
     [settledReceipts.length, settlements.length],
@@ -693,7 +663,7 @@ export default function GroupLedgerScreen() {
               {receiptWhen(item.created_at)} · {receiptStatusLabel(item.id)}
             </Text>
           </View>
-          <MoneyText amountMinor={toMinorUnits(Number(item.total_amount || 0))} size="md" color={theme.colors.textPrimary} />
+          <MoneyText amountMinor={receiptAmountMinor(item, settlementByReceipt.get(item.id))} size="md" color={theme.colors.textPrimary} />
           <Ionicons name="chevron-forward" size={16} color={theme.colors.textMuted} />
         </Pressable>
       </View>

@@ -7,9 +7,13 @@ import {
   deriveConfirmItemsPhase,
   deriveGroupSettlementState,
   deriveHistorySettlementSummary,
+  deriveHomeSettlementHero,
   deriveReceiptSettlementState,
   deriveWebGuestSettlementState,
+  groupListStatusLabel,
   historyReceiptBadge,
+  recentOpenSplits,
+  summarizeGroupList,
   hostSelectedPenceFromFingerprint,
   receiptDetailSettlementInput,
   selectionMatchesFingerprint,
@@ -806,6 +810,188 @@ it('prices one unit of a 3× line instead of the whole line', () => {
   assertEqual(state.unclaimedPence, 2500);
   assertEqual(state.claimedItemsCount, 0);
   assertEqual(state.isSettled, false);
+});
+
+function openLine(id: string, pence: number, claimedTicks = 0): StoredSettlementLine {
+  return {
+    id,
+    receiptId: id,
+    price: pence / 100,
+    quantity: 1,
+    lineTotalPence: pence,
+    totalTicks: 100,
+    claimedTicks,
+    splitMode: 'single',
+  };
+}
+
+it('reproduces TestFlight build 23: zero mirrors and a host-only group are not settled', () => {
+  const molliesItems = [openLine('m1', 1800), openLine('m2', 2006)];
+  const brotherItems = [
+    openLine('b1', 1400, 100),
+    openLine('b2', 1200),
+    openLine('b3', 1250),
+    openLine('b4', 1050),
+  ];
+  const mollies = settlementFromStoredReceipt({
+    totalAmount: 0,
+    grandTotalPence: 0,
+    claimableSubtotalPence: 0,
+    serviceChargePence: 0,
+    taxPence: 0,
+    tipPence: 0,
+    discountPence: 0,
+    hostId: 'adam',
+    payerId: 'adam',
+    payerName: 'Adam',
+    items: molliesItems,
+    claims: [],
+    shareClaims: [],
+  });
+  const brother = settlementFromStoredReceipt({
+    totalAmount: 0,
+    grandTotalPence: 0,
+    claimableSubtotalPence: 0,
+    hostId: 'adam',
+    payerId: 'adam',
+    payerName: 'Adam',
+    items: brotherItems,
+    claims: [],
+  });
+  const hostRowOnly = settlementFromStoredReceipt({
+    totalAmount: 0,
+    grandTotalPence: 0,
+    claimableSubtotalPence: 0,
+    hostId: 'adam',
+    payerId: 'adam',
+    items: molliesItems,
+    claims: [{ userId: 'adam', itemIds: ['m1', 'm2'], paid: true }],
+  });
+
+  assertEqual(mollies.isSettled, false);
+  assertEqual(mollies.totalPence, 3806);
+  assertTrue(mollies.unclaimedPence > 0, 'Mollie unclaimed pence collapsed');
+  assertEqual(mollies.unclaimedPence, 3806);
+  assertEqual(historyReceiptBadge(mollies).label, '£38.06 unclaimed');
+  assertEqual(brother.isSettled, false);
+  assertEqual(brother.totalPence, 4900);
+  assertEqual(brother.unclaimedPence, 3500);
+  assertEqual(brother.claimedItemsCount, 1);
+  assertEqual(historyReceiptBadge(brother).label, '£35.00 unclaimed');
+  assertEqual(hostRowOnly.isSettled, false);
+  assertEqual(hostRowOnly.unclaimedPence, 3806);
+
+  const history = deriveHistorySettlementSummary([mollies, brother]);
+  assertEqual(history.totalBillsCount, 2);
+  assertEqual(history.settledCount, 0);
+  assertEqual(history.unsettledCount, 2);
+
+  const manchester = deriveGroupSettlementState([mollies]);
+  const brunch = deriveGroupSettlementState([brother]);
+  assertTrue(manchester.groupStatus !== 'all_settled', 'Manchester was marked settled');
+  assertTrue(brunch.groupStatus !== 'all_settled', 'Brunch was marked settled');
+  const list = summarizeGroupList([manchester, brunch]);
+  assertEqual(list.allSettled, false);
+  assertTrue(list.totalAmountLeftPence > 0, 'group list left nothing to settle');
+  const banner = groupListStatusLabel(list, 2);
+  assertTrue(!banner.startsWith('All settled'), banner);
+
+  const home = deriveHomeSettlementHero([mollies, brother]);
+  assertEqual(home.allSettled, false);
+  assertEqual(home.openSplitCount, 2);
+  assertEqual(home.statusLabel, '2 OPEN SPLITS');
+  assertTrue(home.unclaimedPence > 0, 'home hero hid the unclaimed amount');
+  assertTrue(!home.caption.includes('All settled'), home.caption);
+  const recent = recentOpenSplits([
+    { id: 'mollies', settlement: mollies },
+    { id: 'brother', settlement: brother },
+  ], 3);
+  assertEqual(recent.map((row) => row.id), ['mollies', 'brother']);
+});
+
+it('never settles a receipt whose line items failed to load', () => {
+  const missing = settlementFromStoredReceipt({
+    totalAmount: 38.06,
+    grandTotalPence: 0,
+    claimableSubtotalPence: 0,
+    hostId: 'adam',
+    payerId: 'adam',
+    items: [],
+    claims: [],
+    shareClaims: [],
+  });
+  const zero = deriveReceiptSettlementState({
+    totalCents: 0,
+    claimableSubtotalPence: 0,
+    payerName: 'Adam',
+    payerId: 'adam',
+    items: [],
+  });
+  assertEqual(missing.isSettled, false);
+  assertEqual(missing.totalItemsCount, 0);
+  assertEqual(missing.unclaimedPence, 3806);
+  assertEqual(zero.isSettled, false);
+  assertEqual(zero.totalItemsCount, 0);
+  assertTrue(historyReceiptBadge(missing).tone !== 'settled', 'an unloaded bill was badged settled');
+  assertEqual(deriveHomeSettlementHero([missing]).allSettled, false);
+});
+
+it('settles only a fully claimed paid bill and drops it from open home splits', () => {
+  const settled = settlementFromStoredReceipt({
+    totalAmount: 0,
+    grandTotalPence: 0,
+    claimableSubtotalPence: 0,
+    hostId: 'adam',
+    payerId: 'adam',
+    items: [openLine('a', 1400, 100), openLine('b', 1200, 100)],
+    claims: [],
+  });
+  const guestStillOwes = settlementFromStoredReceipt({
+    totalAmount: 0,
+    grandTotalPence: 0,
+    claimableSubtotalPence: 0,
+    hostId: 'adam',
+    payerId: 'adam',
+    items: [openLine('a', 1400, 100), openLine('b', 1200, 100)],
+    shareClaims: [
+      { itemId: 'a', participantId: 'adam', ticks: 100, isHost: true, paid: true },
+      { itemId: 'b', participantId: 'jay', ticks: 100, paid: false },
+    ],
+  });
+  assertEqual(settled.isSettled, true);
+  assertEqual(settled.unclaimedPence, 0);
+  assertEqual(settled.unpaidGuestPence, 0);
+  assertEqual(settled.amountLeftPence, 0);
+  assertEqual(historyReceiptBadge(settled).label, 'Settled');
+  assertEqual(guestStillOwes.isSettled, false);
+  assertEqual(guestStillOwes.unpaidGuestPence, 1200);
+  assertEqual(deriveHistorySettlementSummary([settled]).settledCount, 1);
+  assertEqual(deriveHistorySettlementSummary([settled]).unsettledCount, 0);
+  assertEqual(deriveGroupSettlementState([settled]).groupStatus, 'all_settled');
+  assertEqual(deriveHomeSettlementHero([settled]).allSettled, true);
+  assertEqual(recentOpenSplits([{ id: 'settled', settlement: settled }, { id: 'open', settlement: guestStillOwes }]).map((row) => row.id), ['open']);
+
+  const services = [
+    'src/services/HomeFeedService.ts',
+    'src/services/ReceiptService.ts',
+    'src/services/GroupService.ts',
+    'src/services/SettlementService.ts',
+  ];
+  const itemColumns = 'id, receipt_id, price, quantity, line_total_pence, total_ticks, claimed_ticks, split_mode';
+  const hydration = fs.readFileSync(`${process.cwd()}/src/services/receiptSettlementHydration.ts`, 'utf8');
+  assertTrue(hydration.includes('hydrateReceiptsWithSettlementState'), 'shared hydration helper is missing');
+  assertTrue(hydration.includes(itemColumns), 'item columns drifted out of the shared query');
+  assertTrue(hydration.includes('bill_item_claims'), 'share claims are not loaded');
+  assertTrue(hydration.includes('receipt_id, user_id, amount_minor, item_ids'), 'split columns drifted out of the shared query');
+  for (const file of services) {
+    const source = fs.readFileSync(`${process.cwd()}/${file}`, 'utf8');
+    assertTrue(source.includes('hydrateReceiptsWithSettlementState'), `${file} does not use the shared hydration`);
+    assertTrue(!source.includes(itemColumns), `${file} still selects settlement items itself`);
+  }
+  const groupDetail = fs.readFileSync(`${process.cwd()}/src/app/group/[id].tsx`, 'utf8');
+  assertTrue(groupDetail.includes('settlementByReceiptId'), 'group detail does not consume hydrated settlement');
+  assertTrue(!groupDetail.includes('settlementFromStoredReceipt'), 'group detail maps settlement on its own');
+  assertTrue(!groupDetail.includes("receipt.status === 'settled'"), 'group detail still treats status settled as paid');
 });
 
 it('wires the guest page hero to the web settlement adapter', () => {

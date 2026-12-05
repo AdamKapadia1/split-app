@@ -14,7 +14,8 @@ import {
   type ClaimOutcome,
 } from '@/utils/claimOutcome';
 import { reportClassifiedError } from '@/utils/sentry';
-import { parseStoredLine, settlementFromStoredReceipt, type StoredSettlementLine } from '@/utils/receiptSettlementState';
+import { settlementFromStoredReceipt, type ReceiptSettlementState } from '@/utils/receiptSettlementState';
+import { hydrateReceiptsWithSettlementState, type SettlementHydrationClient } from '@/services/receiptSettlementHydration';
 import { toMinorUnits } from '@/utils/money';
 import type { ShareSeat } from '@/utils/splitRoster';
 import { parseLedgerSummary, type CanonicalLedgerSummary } from '@/utils/canonicalLedger';
@@ -545,17 +546,19 @@ export class ReceiptService {
       }
 
       const page = sliceLookaheadPage(parsed, pageLimit);
-      const receiptIds = page.items.map((receipt) => receipt.id);
-      const [shares, lines] = await Promise.all([
-        loadHistoryShares(client, receiptIds, signal),
-        loadHistoryLines(client, receiptIds, signal),
-      ]);
+      const hydrated = await hydrateReceiptsWithSettlementState(client as unknown as SettlementHydrationClient, page.items, { signal });
       return {
         items: page.items.map((receipt) => toReceiptHistoryItem(
           receipt,
           names,
-          shares.get(receipt.id) ?? [],
-          lines.get(receipt.id) ?? [],
+          hydrated.get(receipt.id)?.settlement ?? settlementFromStoredReceipt({
+            totalAmount: Number(receipt.total_amount || 0),
+            grandTotalPence: receipt.grand_total_pence,
+            claimableSubtotalPence: receipt.claimable_subtotal_pence,
+            hostId: receipt.host_id,
+            payerId: receipt.paid_by ?? receipt.host_id,
+            items: [],
+          }),
         )),
         hasMore: page.hasMore,
         nextCursor: page.nextCursor,
@@ -670,98 +673,21 @@ function abortError(source: unknown): Error {
 function toReceiptHistoryItem(
   receipt: StoredReceipt,
   names: Map<string, string>,
-  shares: readonly { userId: string; amountPence: number; itemIds: readonly string[] }[],
-  lines: readonly StoredSettlementLine[],
+  settlement: ReceiptSettlementState,
 ): ReceiptHistoryItem {
   const groupId = receipt.group_id;
-  const settlement = settlementFromStoredReceipt({
-    totalAmount: Number(receipt.total_amount || 0),
-    grandTotalPence: receipt.grand_total_pence,
-    hostId: receipt.host_id,
-    payerId: receipt.paid_by ?? receipt.host_id,
-    items: lines,
-    claims: shares.map((share) => ({ userId: share.userId, itemIds: share.itemIds })),
-  });
+  const printedMinor = toMinorUnits(Number(receipt.total_amount || 0));
   return {
     id: receipt.id,
     group_id: groupId,
     group_name: groupId ? names.get(groupId) ?? null : null,
     merchant_name: receipt.merchant_name,
     restaurant_name: receipt.restaurant_name,
-    total_minor: toMinorUnits(Number(receipt.total_amount || 0)),
+    total_minor: settlement.totalPence > 0 ? settlement.totalPence : printedMinor,
     created_at: receipt.created_at,
     balance_settled: settlement.isSettled,
     settlement,
   };
-}
-
-async function loadHistoryShares(
-  client: NonNullable<typeof supabase>,
-  receiptIds: readonly string[],
-  signal?: AbortSignal,
-): Promise<Map<string, { userId: string; amountPence: number; itemIds: string[] }[]>> {
-  const shares = new Map<string, { userId: string; amountPence: number; itemIds: string[] }[]>();
-  if (receiptIds.length === 0 || signal?.aborted) return shares;
-  try {
-    let query = client.from('receipt_splits').select('receipt_id, user_id, amount_minor, item_ids').in('receipt_id', receiptIds);
-    if (signal) query = query.abortSignal(signal);
-    const { data, error } = await query;
-    if (signal?.aborted || isAbortError(error)) throw abortError(error);
-    if (error) throw error;
-    if (!Array.isArray(data)) return shares;
-    for (const entry of data) {
-      if (!entry || typeof entry !== 'object') continue;
-      const row = entry as { receipt_id?: unknown; user_id?: unknown; amount_minor?: unknown; item_ids?: unknown };
-      if (typeof row.receipt_id !== 'string' || typeof row.user_id !== 'string') continue;
-      const amountPence = typeof row.amount_minor === 'number' && Number.isInteger(row.amount_minor)
-        ? row.amount_minor
-        : typeof row.amount_minor === 'string' && /^\d+$/.test(row.amount_minor)
-          ? Number(row.amount_minor)
-          : null;
-      if (amountPence === null || !Number.isSafeInteger(amountPence)) continue;
-      const itemIds = Array.isArray(row.item_ids)
-        ? row.item_ids.filter((itemId): itemId is string => typeof itemId === 'string' && itemId.length > 0)
-        : [];
-      const list = shares.get(row.receipt_id) ?? [];
-      list.push({ userId: row.user_id, amountPence, itemIds });
-      shares.set(row.receipt_id, list);
-    }
-  } catch (error) {
-    if (signal?.aborted || isAbortError(error)) throw abortError(error);
-    logger.error('ReceiptService', { method: 'fetchReceiptHistoryPage', code: 'SPLITS_FAILED' });
-  }
-  return shares;
-}
-
-async function loadHistoryLines(
-  client: NonNullable<typeof supabase>,
-  receiptIds: readonly string[],
-  signal?: AbortSignal,
-): Promise<Map<string, StoredSettlementLine[]>> {
-  const lines = new Map<string, StoredSettlementLine[]>();
-  if (receiptIds.length === 0 || signal?.aborted) return lines;
-  try {
-    let query = client
-      .from('items')
-      .select('id, receipt_id, price, quantity, line_total_pence, total_ticks, claimed_ticks, split_mode')
-      .in('receipt_id', receiptIds);
-    if (signal) query = query.abortSignal(signal);
-    const { data, error } = await query;
-    if (signal?.aborted || isAbortError(error)) throw abortError(error);
-    if (error) throw error;
-    if (!Array.isArray(data)) return lines;
-    for (const entry of data) {
-      const line = parseStoredLine(entry);
-      if (!line) continue;
-      const list = lines.get(line.receiptId) ?? [];
-      list.push(line);
-      lines.set(line.receiptId, list);
-    }
-  } catch (error) {
-    if (signal?.aborted || isAbortError(error)) throw abortError(error);
-    logger.error('ReceiptService', { method: 'fetchReceiptHistoryPage', code: 'ITEMS_FAILED' });
-  }
-  return lines;
 }
 
 function requireId(value: string, field: string): string {

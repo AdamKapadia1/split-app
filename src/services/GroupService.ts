@@ -14,11 +14,11 @@ import { logger } from '@/utils/logger';
 import { toE164 } from '@/utils/phone';
 import {
   deriveGroupSettlementState,
-  parseStoredLine,
   settlementFromStoredReceipt,
   type GroupSettlementState,
-  type StoredSettlementLine,
+  type ReceiptSettlementState,
 } from '@/utils/receiptSettlementState';
+import { hydrateReceiptsWithSettlementState, SETTLEMENT_SPLIT_COLUMNS, type HydratedReceipt, type SettlementHydrationClient } from '@/services/receiptSettlementHydration';
 import {
   deriveGroupLedgerStatus,
   type GroupLedgerReceiptInput,
@@ -273,7 +273,7 @@ class GroupService {
         client.from('settlements').select('group_id, from_user_id, to_user_id, amount_minor, voided_at, created_at').in('group_id', ids),
         client
           .from('receipt_splits')
-          .select('receipt_id, user_id, amount_minor, item_ids, receipts!inner(group_id)')
+          .select(`${SETTLEMENT_SPLIT_COLUMNS}, receipts!inner(group_id)`)
           .in('receipts.group_id', ids),
       ]);
 
@@ -291,17 +291,13 @@ class GroupService {
         if (receiptIds.length === 0) {
           splitRows = [];
         } else {
-          const fallback = await client.from('receipt_splits').select('receipt_id, user_id, amount_minor, item_ids').in('receipt_id', receiptIds);
+          const fallback = await client.from('receipt_splits').select(SETTLEMENT_SPLIT_COLUMNS).in('receipt_id', receiptIds);
           if (fallback.error) throw fallback.error;
           splitRows = (fallback.data ?? []) as unknown[];
         }
       }
 
-      const receiptIds = receipts.flatMap((row) => {
-        const id = row && typeof row === 'object' ? text((row as { id?: unknown }).id) : '';
-        return id ? [id] : [];
-      });
-      const lineItems = await loadGroupLines(client, receiptIds);
+      const hydrated = await hydrateReceiptsWithSettlementState(client as unknown as SettlementHydrationClient, receipts);
       return buildBalanceSummaries(
         ids,
         userId,
@@ -309,7 +305,7 @@ class GroupService {
         receipts,
         (settlementsResult.data ?? []) as unknown[],
         splitRows,
-        lineItems,
+        hydrated,
       );
     } catch (error) {
       throw asGroupError(error);
@@ -571,7 +567,7 @@ function buildBalanceSummaries(
   receiptRows: unknown[],
   settlementRows: unknown[],
   splitRows: unknown[],
-  lineItems: readonly StoredSettlementLine[],
+  hydrated: ReadonlyMap<string, HydratedReceipt>,
 ): GroupBalanceSummary[] {
   const membersByGroup = new Map<string, RankedSummaryMember[]>();
   for (const raw of memberRows) {
@@ -658,7 +654,6 @@ function buildBalanceSummaries(
   }
 
   const splitsByGroup = new Map<string, SettlementSplitInput[]>();
-  const claimsByReceipt = new Map<string, { userId: string; itemIds: string[] }[]>();
   for (const raw of splitRows) {
     if (!raw || typeof raw !== 'object') continue;
     const row = raw as { receipt_id?: unknown; user_id?: unknown; amount_minor?: unknown; item_ids?: unknown };
@@ -670,12 +665,6 @@ function buildBalanceSummaries(
     const bucket = splitsByGroup.get(groupId) ?? [];
     bucket.push({ receipt_id: receiptId, user_id: splitUserId, amount_minor: amountMinor });
     splitsByGroup.set(groupId, bucket);
-    const itemIds = Array.isArray(row.item_ids)
-      ? row.item_ids.filter((itemId): itemId is string => typeof itemId === 'string' && itemId.length > 0)
-      : [];
-    const claims = claimsByReceipt.get(receiptId) ?? [];
-    claims.push({ userId: splitUserId, itemIds });
-    claimsByReceipt.set(receiptId, claims);
   }
 
   return groupIds.map((groupId) => {
@@ -690,17 +679,9 @@ function buildBalanceSummaries(
       viewerId,
     );
 
-    const settlement = deriveGroupSettlementState((receiptsByGroup.get(groupId) ?? []).map((receipt) => {
-      const facts = receiptFacts.get(receipt.id);
-      return settlementFromStoredReceipt({
-        totalAmount: facts?.totalAmount ?? 0,
-        grandTotalPence: facts?.grandTotalPence,
-        hostId: facts?.hostId ?? null,
-        payerId: facts?.payerId,
-        items: lineItems.filter((line) => line.receiptId === receipt.id),
-        claims: claimsByReceipt.get(receipt.id) ?? [],
-      });
-    }));
+    const settlement = deriveGroupSettlementState((receiptsByGroup.get(groupId) ?? []).map((receipt) => (
+      hydrated.get(receipt.id)?.settlement ?? openReceiptSettlement(receiptFacts.get(receipt.id))
+    )));
 
     return {
       id: groupId,
@@ -714,26 +695,14 @@ function buildBalanceSummaries(
   });
 }
 
-async function loadGroupLines(client: NonNullable<typeof supabase>, receiptIds: readonly string[]): Promise<StoredSettlementLine[]> {
-  if (receiptIds.length === 0 || !supabase) return [];
-  const lines: StoredSettlementLine[] = [];
-  try {
-    for (let index = 0; index < receiptIds.length; index += 80) {
-      const chunk = receiptIds.slice(index, index + 80);
-      const { data, error } = await client
-        .from('items')
-        .select('id, receipt_id, price, quantity, line_total_pence, total_ticks, claimed_ticks, split_mode')
-        .in('receipt_id', chunk);
-      if (error) throw error;
-      for (const row of data ?? []) {
-        const line = parseStoredLine(row);
-        if (line) lines.push(line);
-      }
-    }
-  } catch {
-    logger.error('GroupService balance', { code: 'ITEMS_FAILED' });
-  }
-  return lines;
+function openReceiptSettlement(facts: { hostId: string | null; payerId: string | null; totalAmount: number; grandTotalPence: number | null } | undefined): ReceiptSettlementState {
+  return settlementFromStoredReceipt({
+    totalAmount: facts?.totalAmount ?? 0,
+    grandTotalPence: facts?.grandTotalPence,
+    hostId: facts?.hostId ?? null,
+    payerId: facts?.payerId,
+    items: [],
+  });
 }
 
 function ledgerStatusForGroup(

@@ -37,7 +37,7 @@ import {
   type HomeBalanceReceipt,
   type HomeBalances,
 } from '@/utils/homeBalances';
-import { historyReceiptBadge } from '@/utils/receiptSettlementState';
+import { deriveHomeSettlementHero, historyReceiptBadge, recentOpenSplits, type HomeSettlementHero } from '@/utils/receiptSettlementState';
 import { createTapId } from '@/utils/notifications';
 
 const CARD = luxury.bgElevated;
@@ -196,7 +196,8 @@ export default function HomeScreen() {
   const balances = feed
     ? computeHomeBalances(feed.map(toBalanceReceipt), userId)
     : EMPTY_BALANCES;
-  const recent = (feed ?? []).filter((receipt) => !receipt.settlement.isSettled).slice(0, 3);
+  const hero = deriveHomeSettlementHero((feed ?? []).map((receipt) => receipt.settlement));
+  const recent = recentOpenSplits(feed ?? [], 3);
   const identity = resolveMemberIdentity({
     metadata: session?.user.user_metadata,
     profileFullName,
@@ -293,7 +294,7 @@ export default function HomeScreen() {
 
           {feed !== null ? (
             <>
-              <HeroCard balances={balances} />
+              <HeroCard hero={hero} balances={balances} />
               <View style={styles.quickRow}>
                 <GlossyButton
                   variant="iris"
@@ -440,20 +441,24 @@ export default function HomeScreen() {
   );
 }
 
-function heroTone(balances: HomeBalances): VelorTone {
-  if (balances.status === 'settled') return 'mint';
+function heroTone(hero: HomeSettlementHero, balances: HomeBalances): VelorTone {
+  if (!hero.allSettled) return 'amber';
   if (balances.status === 'owes') return 'amber';
-  return 'iris';
+  if (balances.status === 'owed') return 'iris';
+  return 'mint';
 }
 
 function subBalanceInk(amount: number, active: string) {
   return amount > 0 ? active : velor.zero;
 }
 
-function HeroCard({ balances }: { balances: HomeBalances }) {
-  const parts = formatPenceParts(Math.abs(balances.netPence));
-  const settled = balances.status === 'settled';
-  const statusLabel = balances.status === 'owed' ? "YOU'RE OWED" : balances.status === 'owes' ? 'YOU OWE' : 'ALL SETTLED UP';
+function HeroCard({ hero, balances }: { hero: HomeSettlementHero; balances: HomeBalances }) {
+  const open = !hero.allSettled;
+  const parts = formatPenceParts(open ? hero.amountLeftPence : Math.abs(balances.netPence));
+  const settled = !open && balances.status === 'settled';
+  const statusLabel = open
+    ? hero.statusLabel
+    : balances.status === 'owed' ? "YOU'RE OWED" : balances.status === 'owes' ? 'YOU OWE' : 'ALL SETTLED UP';
   const pill = settled
     ? { fill: 'rgba(46, 229, 157, 0.12)', border: 'rgba(46, 229, 157, 0.28)', dot: velor.mint, text: velor.mintText }
     : balances.status === 'owes'
@@ -463,17 +468,18 @@ function HeroCard({ balances }: { balances: HomeBalances }) {
   const oweInk = subBalanceInk(balances.youOwePence, velor.amber);
 
   return (
-    <BrushedHeroCard tone={heroTone(balances)} style={styles.hero} contentStyle={styles.heroContent}>
+    <BrushedHeroCard tone={heroTone(hero, balances)} style={styles.hero} contentStyle={styles.heroContent}>
       <View style={styles.heroTop}>
         <View style={[styles.heroStatus, { backgroundColor: pill.fill, borderColor: pill.border }]}>
           <View style={[styles.statusDot, { backgroundColor: pill.dot, shadowColor: pill.dot }]} />
           <Text style={[styles.heroStatusText, { color: pill.text }]}>{statusLabel}</Text>
         </View>
       </View>
-      <Text accessibilityLabel={poundsLabel(balances.netPence)} style={styles.heroAmount}>
+      <Text accessibilityLabel={open ? hero.caption : poundsLabel(balances.netPence)} style={styles.heroAmount}>
         <Text style={styles.heroPounds}>{`£${parts.pounds}`}</Text>
         <Text style={styles.heroPence}>{parts.pence}</Text>
       </Text>
+      {open ? <Text style={styles.heroCaption}>{hero.caption}</Text> : null}
       <View style={styles.heroSplit}>
         <View style={styles.heroPill}>
           <View style={styles.heroPillLabel}>
@@ -632,6 +638,13 @@ const styles = StyleSheet.create({
     lineHeight: 14,
     fontWeight: '700',
     letterSpacing: 1.2,
+  },
+  heroCaption: {
+    marginTop: 6,
+    fontSize: 13,
+    lineHeight: 18,
+    fontWeight: '600',
+    color: '#FFD089',
   },
   heroAmount: {
     marginTop: 18,
