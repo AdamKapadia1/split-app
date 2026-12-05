@@ -15,7 +15,6 @@ import { MoneyText } from '@/components/MoneyText';
 import { Skeleton } from '@/components/skeleton';
 import { SmokedGlassCard } from '@/components/SmokedGlassCard';
 import { VelorBrand } from '@/components/VelorBrand';
-import { VelorHeader } from '@/components/VelorHeader';
 import { luxury } from '@/constants/theme';
 import { useForegroundRefresh } from '@/hooks/useForegroundRefresh';
 import { useReceiptLedgerRealtime } from '@/hooks/useReceiptLedgerRealtime';
@@ -38,6 +37,14 @@ type Group = {
   created_by: string;
   created_at: string;
 };
+
+function groupCardMeta(memberCount: number, receiptCount: number, totalSpendPence: number) {
+  const members = `${memberCount} ${memberCount === 1 ? 'member' : 'members'}`;
+  const parts = [members];
+  if (receiptCount > 0) parts.push(`${receiptCount} ${receiptCount === 1 ? 'bill' : 'bills'}`);
+  if (totalSpendPence > 0) parts.push(formatPence(totalSpendPence));
+  return parts.join(' · ');
+}
 
 export default function GroupsScreen() {
   const router = useRouter();
@@ -233,6 +240,12 @@ export default function GroupsScreen() {
     setModalVisible(true);
   };
 
+  const openStarter = (name: string) => {
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
+    setNewGroupName(name);
+    setModalVisible(true);
+  };
+
   const closeModal = () => {
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
     setModalVisible(false);
@@ -258,14 +271,23 @@ export default function GroupsScreen() {
     <AmbientScreenBackground>
     <SafeAreaView edges={['top']} style={styles.container}>
       <View style={styles.header}>
-        <VelorHeader
-          name={identity.avatarName}
-          userId={userId ?? undefined}
-          onPressAvatar={() => setAccountOpen(true)}
-        />
         <View style={styles.titleRow}>
-          <Text accessibilityRole="header" style={styles.title}>Groups</Text>
-          <GlossyButton compact label="+ New" accessibilityLabel="New group" onPress={openModal} />
+          <Text accessibilityRole="header" style={styles.title} numberOfLines={1}>Groups</Text>
+          <View style={styles.headerActions}>
+            <GlossyButton compact label="+ New" accessibilityLabel="New group" onPress={openModal} />
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Open account settings"
+              hitSlop={10}
+              onPress={() => {
+                void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
+                setAccountOpen(true);
+              }}
+              style={styles.avatarButton}
+            >
+              <AvatarBadge name={identity.avatarName} userId={userId ?? undefined} size={40} />
+            </Pressable>
+          </View>
         </View>
       </View>
 
@@ -347,7 +369,7 @@ export default function GroupsScreen() {
                             </View>
                           ) : null}
                           <Text style={styles.memberCount} numberOfLines={1} ellipsizeMode="tail">
-                            {`${memberCount} ${memberCount === 1 ? 'member' : 'members'}`}
+                            {groupCardMeta(memberCount, summary.receiptCount, summary.settlement.totalSpendPence)}
                           </Text>
                         </View>
                       )}
@@ -365,6 +387,25 @@ export default function GroupsScreen() {
               })}
             </View>
           )}
+          {groups.length <= 2 ? (
+            <View style={styles.quickStart}>
+              <Text style={styles.quickStartLabel}>Quick start</Text>
+              <View style={styles.quickStartRow}>
+                {(['Dinner', 'Holiday', 'Flatshare'] as const).map((name) => (
+                  <Pressable
+                    key={name}
+                    accessibilityRole="button"
+                    accessibilityLabel={`New ${name} group`}
+                    onPress={() => openStarter(name)}
+                    style={styles.quickChip}
+                  >
+                    <Text style={styles.quickChipPlus}>+</Text>
+                    <Text style={styles.quickChipText} numberOfLines={1}>{name}</Text>
+                  </Pressable>
+                ))}
+              </View>
+            </View>
+          ) : null}
         </ScrollView>
       )}
 
@@ -586,15 +627,46 @@ function BalancePill({ summary }: { summary: GroupBalanceSummary }) {
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: 'transparent' },
-  header: { paddingHorizontal: 20, paddingTop: 8, paddingBottom: 8 },
+  header: { paddingHorizontal: 20, paddingTop: 8, paddingBottom: 12 },
   titleRow: {
-    marginTop: 16,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 12,
   },
-  title: { fontSize: 28, lineHeight: 34, fontWeight: '700', letterSpacing: -0.6, color: luxury.textPrimary },
+  title: { flex: 1, minWidth: 0, fontSize: 30, lineHeight: 36, fontWeight: '700', letterSpacing: -0.6, color: luxury.textPrimary },
+  headerActions: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  avatarButton: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  quickStart: { marginTop: 24, marginHorizontal: 16 },
+  quickStartLabel: {
+    marginBottom: 10,
+    fontSize: 11,
+    lineHeight: 14,
+    fontWeight: '600',
+    letterSpacing: 1,
+    textTransform: 'uppercase',
+    color: '#8E8E9F',
+  },
+  quickStartRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  quickChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    borderRadius: 999,
+    paddingVertical: 9,
+    paddingHorizontal: 14,
+    backgroundColor: 'rgba(255, 255, 255, 0.04)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.08)',
+  },
+  quickChipPlus: { fontSize: 13, lineHeight: 16, fontWeight: '500', color: 'rgba(247,248,250,0.72)' },
+  quickChipText: { fontSize: 13, lineHeight: 16, fontWeight: '500', color: 'rgba(247,248,250,0.92)' },
   newShadow: {
     borderRadius: 999,
     shadowColor: '#8B95FF',

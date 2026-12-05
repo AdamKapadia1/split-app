@@ -78,6 +78,30 @@ function merchantLabel(receipt: HomeFeedReceipt) {
   return restaurant || 'Receipt';
 }
 
+function settledHomeSummary(receipts: readonly HomeFeedReceipt[]) {
+  let settledCount = 0;
+  let totalSplitPence = 0;
+  const venues = new Map<string, { name: string; visits: number; spendPence: number }>();
+  for (const receipt of receipts) {
+    if (receipt.settlement.isSettled !== true) continue;
+    settledCount += 1;
+    const spend = Number.isFinite(receipt.totalMinor) ? Math.max(0, Math.trunc(receipt.totalMinor)) : 0;
+    totalSplitPence += spend;
+    const name = merchantLabel(receipt);
+    const current = venues.get(name) ?? { name, visits: 0, spendPence: 0 };
+    current.visits += 1;
+    current.spendPence += spend;
+    venues.set(name, current);
+  }
+  let topVenue: { name: string; visits: number; spendPence: number } | null = null;
+  for (const venue of venues.values()) {
+    if (!topVenue || venue.visits > topVenue.visits || (venue.visits === topVenue.visits && venue.spendPence > topVenue.spendPence)) {
+      topVenue = venue;
+    }
+  }
+  return { settledCount, totalSplitPence, topVenue };
+}
+
 function recentSplitMeta(createdAt: string, groupName: string | null | undefined) {
   const when = formatSmartDate(createdAt);
   const group = typeof groupName === 'string' ? groupName.trim() : '';
@@ -318,6 +342,12 @@ export default function HomeScreen() {
     viewerOwesPence: viewerOwesOnReceipt(receipt, userId),
   })), userId);
   const recent = recentOpenSplits(feed ?? [], 3);
+  const homeSummary = settledHomeSummary(feed ?? []);
+  const hasHistory = homeSummary.settledCount > 0 || homeSummary.totalSplitPence > 0 || (feed?.length ?? 0) > 0;
+  const openHistory = () => {
+    hapticImpactLight();
+    router.push('/(tabs)/history');
+  };
   const identity = resolveMemberIdentity({
     metadata: session?.user.user_metadata,
     profileFullName,
@@ -451,24 +481,98 @@ export default function HomeScreen() {
                   ) : null}
                 </View>
                 {recent.length === 0 ? (
-                  <View style={styles.emptyCard}>
-                    <View style={styles.emptyIcon}>
-                      <Ionicons name="receipt-outline" size={22} color={theme.colors.textSecondary} />
+                  hasHistory ? (
+                    <>
+                      <View style={styles.caughtUpCard}>
+                        <View style={styles.caughtUpIcon}>
+                          <Ionicons name="checkmark-circle" size={22} color="#34D399" />
+                        </View>
+                        <View style={styles.caughtUpCopy}>
+                          <Text style={styles.caughtUpTitle} numberOfLines={1}>All caught up</Text>
+                          <Text style={styles.caughtUpBody}>No open splits right now. Settled bills stay in History.</Text>
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel="View history"
+                            hitSlop={8}
+                            onPress={openHistory}
+                            style={styles.historyLinkHit}
+                          >
+                            <Text style={styles.historyLink}>View History →</Text>
+                          </Pressable>
+                        </View>
+                      </View>
+                      <View style={styles.bentoRow}>
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel="Total split"
+                          onPress={openHistory}
+                          style={styles.bentoCard}
+                        >
+                          <Text style={styles.bentoLabel}>Total split</Text>
+                          <Text
+                            style={styles.bentoValue}
+                            numberOfLines={1}
+                            adjustsFontSizeToFit
+                            ellipsizeMode="tail"
+                          >
+                            {poundsLabel(homeSummary.totalSplitPence)}
+                          </Text>
+                          <Text style={styles.bentoMeta} numberOfLines={1} ellipsizeMode="tail">
+                            {homeSummary.settledCount === 1 ? '1 bill settled' : `${homeSummary.settledCount} bills settled`}
+                          </Text>
+                        </Pressable>
+                        {homeSummary.topVenue ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={`Top venue ${homeSummary.topVenue.name}`}
+                            onPress={openHistory}
+                            style={styles.bentoCard}
+                          >
+                            <Text style={styles.bentoLabel}>Top venue</Text>
+                            <View style={styles.venueRow}>
+                              <MerchantLogo
+                                merchantName={homeSummary.topVenue.name}
+                                size={24}
+                                borderRadius={6}
+                                fallbackIcon={<CategoryIconTile title={homeSummary.topVenue.name} size={24} />}
+                              />
+                              <Text style={styles.venueName} numberOfLines={1} ellipsizeMode="tail">
+                                {homeSummary.topVenue.name}
+                              </Text>
+                            </View>
+                            <Text style={styles.bentoMeta} numberOfLines={1} ellipsizeMode="tail">
+                              {homeSummary.topVenue.visits > 1
+                                ? `${homeSummary.topVenue.visits} visits`
+                                : homeSummary.topVenue.spendPence > 0
+                                  ? poundsLabel(homeSummary.topVenue.spendPence)
+                                  : 'Most recent'}
+                            </Text>
+                          </Pressable>
+                        ) : (
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel="Settled bills"
+                            onPress={openHistory}
+                            style={styles.bentoCard}
+                          >
+                            <Text style={styles.bentoLabel}>Settled bills</Text>
+                            <Text style={styles.bentoValue} numberOfLines={1} adjustsFontSizeToFit>
+                              {String(homeSummary.settledCount)}
+                            </Text>
+                            <Text style={styles.bentoPaid} numberOfLines={1}>100% paid up</Text>
+                          </Pressable>
+                        )}
+                      </View>
+                    </>
+                  ) : (
+                    <View style={styles.emptyCard}>
+                      <View style={styles.emptyIcon}>
+                        <Ionicons name="receipt-outline" size={22} color={theme.colors.textSecondary} />
+                      </View>
+                      <Text style={styles.emptyTitle}>No splits yet</Text>
+                      <Text style={styles.emptyBody}>Tap Scan Bill above to itemise a receipt with friends.</Text>
                     </View>
-                    <Text style={styles.emptyTitle}>No splits yet</Text>
-                    <Text style={styles.emptyBody}>Scan a bill to itemise it with the people you were with. Settled bills stay in History.</Text>
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel="Scan a bill"
-                      onPress={() => {
-                        hapticImpactLight();
-                        router.push('/scan');
-                      }}
-                      style={styles.primaryButton}
-                    >
-                      <Text style={styles.primaryButtonText}>Scan a bill</Text>
-                    </Pressable>
-                  </View>
+                  )
                 ) : (
                   recent.map((receipt) => {
                     const badge = historyReceiptBadge(receipt.settlement);
@@ -931,6 +1035,62 @@ const styles = StyleSheet.create({
   },
   emptyTitle: { marginTop: 12, fontSize: 16, lineHeight: 22, fontWeight: '600', color: theme.colors.textPrimary },
   emptyBody: { marginTop: 4, fontSize: 13, lineHeight: 18, color: theme.colors.textSecondary, textAlign: 'center' },
+  caughtUpCard: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 12,
+    paddingVertical: 18,
+    paddingHorizontal: 18,
+    borderRadius: 18,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.06)',
+    borderTopColor: 'rgba(255, 255, 255, 0.09)',
+    backgroundColor: CARD,
+  },
+  caughtUpIcon: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'rgba(52, 211, 153, 0.12)',
+  },
+  caughtUpCopy: { flex: 1, minWidth: 0 },
+  caughtUpTitle: { fontSize: 16, lineHeight: 22, fontWeight: '700', color: theme.colors.textPrimary },
+  caughtUpBody: { marginTop: 4, fontSize: 13, lineHeight: 18, color: theme.colors.textSecondary },
+  historyLinkHit: { alignSelf: 'flex-start', marginTop: 10 },
+  historyLink: { fontSize: 14, lineHeight: 18, fontWeight: '600', color: '#818CF8' },
+  bentoRow: { marginTop: 12, flexDirection: 'row', gap: 12 },
+  bentoCard: {
+    flex: 1,
+    minWidth: 0,
+    borderRadius: 16,
+    padding: 14,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.06)',
+    borderTopColor: 'rgba(255, 255, 255, 0.09)',
+    backgroundColor: CARD,
+  },
+  bentoLabel: {
+    fontSize: 11,
+    lineHeight: 14,
+    fontWeight: '600',
+    letterSpacing: 0.8,
+    textTransform: 'uppercase',
+    color: '#8E8E9F',
+  },
+  bentoValue: {
+    marginTop: 8,
+    fontSize: 20,
+    lineHeight: 26,
+    fontWeight: '700',
+    color: theme.colors.textPrimary,
+    fontVariant: ['tabular-nums'],
+  },
+  bentoMeta: { marginTop: 4, fontSize: 12, lineHeight: 16, color: theme.colors.textSecondary, fontVariant: ['tabular-nums'] },
+  bentoPaid: { marginTop: 4, fontSize: 12, lineHeight: 16, fontWeight: '600', color: '#34D399' },
+  venueRow: { marginTop: 8, flexDirection: 'row', alignItems: 'center', gap: 8, minWidth: 0 },
+  venueName: { flex: 1, minWidth: 0, fontSize: 15, lineHeight: 20, fontWeight: '600', color: theme.colors.textPrimary },
   primaryButton: {
     alignSelf: 'stretch',
     marginTop: 18,

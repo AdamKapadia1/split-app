@@ -14,8 +14,8 @@ import { BrushedHeroCard } from '@/components/BrushedHeroCard';
 import { CategoryIconTile } from '@/components/CategoryIconTile';
 import { MerchantLogo } from '@/components/MerchantLogo';
 import { MoneyText } from '@/components/MoneyText';
+import { AvatarBadge } from '@/components/AvatarBadge';
 import { SmokedGlassCard } from '@/components/SmokedGlassCard';
-import { VelorHeader } from '@/components/VelorHeader';
 import { luxury } from '@/constants/theme';
 import { resolveMemberIdentity } from '@/lib/memberName';
 import { supabase } from '@/lib/supabase';
@@ -52,12 +52,11 @@ import {
 
 type HistoryMode = 'preview' | 'expanded';
 
-type HistoryListRow = ReceiptHistoryItem & {
-  sectionKey: string;
-  sectionTitle: string;
-  showDivider: boolean;
-  sectionStart: boolean;
-  sectionEnd: boolean;
+type HistorySectionBlock = {
+  key: string;
+  title: string;
+  groupId: string | null;
+  rows: ReceiptHistoryItem[];
 };
 
 function labelText(value: unknown) {
@@ -88,33 +87,30 @@ function receiptTitle(item: Pick<ReceiptHistoryItem, 'merchant_name' | 'restaura
   return time ? `Receipt • ${day}, ${time}` : `Receipt • ${day}`;
 }
 
-function flattenHistorySections(sections: readonly HistorySection<ReceiptHistoryItem>[] | null | undefined): HistoryListRow[] {
-  const rows: HistoryListRow[] = [];
+function historySectionBlocks(sections: readonly HistorySection<ReceiptHistoryItem>[] | null | undefined): HistorySectionBlock[] {
+  const blocks: HistorySectionBlock[] = [];
   for (const section of Array.isArray(sections) ? sections : []) {
     const data = Array.isArray(section?.data) ? section.data : [];
-    data.forEach((item: ReceiptHistoryItem, index: number) => {
-      rows.push({
-        ...item,
-        sectionKey: section.key,
-        sectionTitle: section.title,
-        showDivider: index > 0,
-        sectionStart: index === 0,
-        sectionEnd: index === data.length - 1,
-      });
+    if (data.length === 0) continue;
+    blocks.push({
+      key: section.key,
+      title: section.title,
+      groupId: section.groupId ?? data[0]?.group_id ?? null,
+      rows: data,
     });
   }
-  return rows;
+  return blocks;
 }
 
-function keyExtractor(item: HistoryListRow) {
-  return item.id;
+function keyExtractor(item: HistorySectionBlock) {
+  return item.key;
 }
 
 export default function HistoryScreen() {
   const router = useRouter();
   const { session } = useSupabaseSession();
   const userId = session?.user.id ?? null;
-  const listRef = useRef<FlatList<HistoryListRow>>(null);
+  const listRef = useRef<FlatList<HistorySectionBlock>>(null);
   const requestGenRef = useRef(0);
   const moreTokenRef = useRef(0);
   const inFlightMoreRef = useRef(false);
@@ -448,15 +444,15 @@ export default function HistoryScreen() {
     endReachedArmed.current = true;
   }, []);
 
-  const renderRow = useCallback(({ item }: { item: HistoryListRow }) => (
-    <GroupedHistoryRow row={item} onDelete={deleteReceipt} onOpen={openReceipt} onOpenGroup={openGroup} />
+  const renderRow = useCallback(({ item }: { item: HistorySectionBlock }) => (
+    <GroupedHistorySection section={item} onDelete={deleteReceipt} onOpen={openReceipt} onOpenGroup={openGroup} />
   ), [deleteReceipt, openGroup, openReceipt]);
 
   const ledger = useMemo(
     () => filterAndGroupReceipts({ receipts: items, searchQuery: '', selectedGroupKey: 'all' }),
     [items],
   );
-  const rows = useMemo(() => flattenHistorySections(ledger.sections), [ledger.sections]);
+  const rows = useMemo(() => historySectionBlocks(ledger.sections), [ledger.sections]);
   const activeFilter = useMemo<ReceiptHistoryFilter>(
     () => ({ searchQuery: appliedSearchText, groupFilter }),
     [appliedSearchText, groupFilter],
@@ -554,14 +550,23 @@ export default function HistoryScreen() {
           <View style={styles.countPill}>
             <Text style={styles.countText}>{countLabel}</Text>
           </View>
-          <View style={styles.metricItem}>
-            <View style={[styles.metricDot, styles.metricSettled]} />
-            <Text style={styles.metricText}>{`${historySummary.settledCount} settled`}</Text>
-          </View>
-          <View style={styles.metricItem}>
-            <View style={[styles.metricDot, styles.metricOpen]} />
-            <Text style={styles.metricText}>{`${historySummary.unsettledCount} unsettled`}</Text>
-          </View>
+          {historySummary.unsettledCount > 0 ? (
+            <>
+              <View style={styles.metricItem}>
+                <View style={[styles.metricDot, styles.metricSettled]} />
+                <Text style={styles.metricText}>{`${historySummary.settledCount} settled`}</Text>
+              </View>
+              <View style={styles.metricItem}>
+                <View style={[styles.metricDot, styles.metricOpen]} />
+                <Text style={styles.metricText}>{`${historySummary.unsettledCount} unsettled`}</Text>
+              </View>
+            </>
+          ) : historySummary.settledCount > 0 ? (
+            <View style={styles.metricItem}>
+              <View style={[styles.metricDot, styles.metricSettled]} />
+              <Text style={styles.metricText}>All settled</Text>
+            </View>
+          ) : null}
         </View>
       </BrushedHeroCard>
 
@@ -641,12 +646,19 @@ export default function HistoryScreen() {
     <AmbientScreenBackground>
     <SafeAreaView edges={['top']} style={styles.container}>
       <View style={styles.header}>
-        <VelorHeader
-          name={identity.avatarName}
-          userId={userId ?? undefined}
-          onPressAvatar={() => setAccountOpen(true)}
-        />
-        <Text accessibilityRole="header" style={styles.title}>History</Text>
+        <Text accessibilityRole="header" style={styles.title} numberOfLines={1}>History</Text>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Open account settings"
+          hitSlop={10}
+          onPress={() => {
+            hapticImpactLight();
+            setAccountOpen(true);
+          }}
+          style={styles.avatarButton}
+        >
+          <AvatarBadge name={identity.avatarName} userId={userId ?? undefined} size={40} />
+        </Pressable>
       </View>
 
       {showSkeleton ? (
@@ -883,46 +895,47 @@ function HistoryNoMatch({
   );
 }
 
-const GroupedHistoryRow = memo(function GroupedHistoryRow({
-  row,
+const GroupedHistorySection = memo(function GroupedHistorySection({
+  section,
   onOpen,
   onDelete,
   onOpenGroup,
 }: {
-  row: HistoryListRow;
+  section: HistorySectionBlock;
   onOpen: (id: string) => void;
   onDelete: (id: string, name: string) => void;
   onOpenGroup: (id: string) => void;
 }) {
   return (
-    <View style={[styles.sectionBlock, row.sectionEnd && styles.sectionBlockEnd]}>
-      {row.sectionStart ? (
-        <View style={styles.sectionHeader}>
-          {row.group_id ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={row.sectionTitle}
-              onPress={() => onOpenGroup(row.group_id as string)}
-              style={styles.sectionTitleRow}
-            >
-              <Text style={styles.sectionTitle} numberOfLines={1} ellipsizeMode="tail">{row.sectionTitle}</Text>
-              <Ionicons name="chevron-forward" size={12} color={theme.colors.textMuted} />
-            </Pressable>
-          ) : (
-            <View style={styles.sectionTitleRow}>
-              <Text style={styles.sectionTitle} numberOfLines={1} ellipsizeMode="tail">{row.sectionTitle}</Text>
-            </View>
-          )}
-        </View>
-      ) : null}
-      <View style={[styles.cardPiece, row.sectionStart && styles.cardPieceStart, row.sectionEnd && styles.cardPieceEnd]}>
-        <HistoryRow item={row} showDivider={row.showDivider} onDelete={onDelete} onOpen={onOpen} />
+    <View style={styles.sectionBlock}>
+      <View style={styles.sectionHeader}>
+        {section.groupId ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={section.title}
+            onPress={() => onOpenGroup(section.groupId as string)}
+            style={styles.sectionTitleRow}
+          >
+            <Text style={styles.sectionTitle} numberOfLines={1} ellipsizeMode="tail">{section.title}</Text>
+            <Ionicons name="chevron-forward" size={12} color={theme.colors.textMuted} />
+          </Pressable>
+        ) : (
+          <View style={styles.sectionTitleRow}>
+            <Text style={styles.sectionTitle} numberOfLines={1} ellipsizeMode="tail">{section.title}</Text>
+          </View>
+        )}
+      </View>
+      <View style={styles.sectionGroup}>
+        {section.rows.map((item, index) => (
+          <View key={item.id}>
+            <HistoryRow item={item} onDelete={onDelete} onOpen={onOpen} />
+            {index < section.rows.length - 1 ? <View style={styles.divider} /> : null}
+          </View>
+        ))}
       </View>
     </View>
   );
 });
-
-const HISTORY_CARD_RADIUS = 18;
 
 function DeleteAction({
   translation,
@@ -954,12 +967,10 @@ function DeleteAction({
 
 const HistoryRow = memo(function HistoryRow({
   item,
-  showDivider,
   onOpen,
   onDelete,
 }: {
   item: ReceiptHistoryItem;
-  showDivider: boolean;
   onOpen: (id: string) => void;
   onDelete: (id: string, name: string) => void;
 }) {
@@ -982,14 +993,13 @@ const HistoryRow = memo(function HistoryRow({
   const dotStyle = badge.tone === 'settled' ? styles.metricSettled : styles.metricOpen;
 
   return (
-    <View>
-      {showDivider ? <View style={styles.divider} /> : null}
-      <View style={styles.swipeClip}>
+    <View style={styles.swipeClip}>
       <Swipeable
         friction={2}
         overshootRight={false}
         rightThreshold={40}
         containerStyle={styles.swipeClip}
+        childrenContainerStyle={styles.swipeFace}
         renderRightActions={(_progress, translation) => (
           <DeleteAction
             translation={translation}
@@ -998,11 +1008,14 @@ const HistoryRow = memo(function HistoryRow({
           />
         )}
       >
-        <SmokedGlassCard
+        <Pressable
+          accessibilityRole="button"
           accessibilityLabel={title}
-          radius={HISTORY_CARD_RADIUS}
-          onPress={() => onOpen(item.id)}
-          contentStyle={styles.row}
+          onPress={() => {
+            hapticImpactLight();
+            onOpen(item.id);
+          }}
+          style={styles.row}
         >
           <MerchantLogo
             merchantName={title}
@@ -1015,10 +1028,10 @@ const HistoryRow = memo(function HistoryRow({
               <Text style={styles.merchant} numberOfLines={1} ellipsizeMode="tail">{title}</Text>
             </View>
             <View style={styles.metaRow}>
-              <Text style={styles.date} numberOfLines={1}>{formatSmartDate(item.created_at)}</Text>
+              <Text style={styles.date} numberOfLines={1} ellipsizeMode="tail">{formatSmartDate(item.created_at)}</Text>
               <View style={[styles.statusPill, badgeStyle]}>
                 <View style={[styles.statusDot, dotStyle]} />
-                <Text style={[styles.statusText, badgeText]}>
+                <Text style={[styles.statusText, badgeText]} numberOfLines={1}>
                   {badge.label}
                 </Text>
               </View>
@@ -1028,9 +1041,8 @@ const HistoryRow = memo(function HistoryRow({
             <MoneyText amountMinor={item.total_minor} size="lg" color={velor.ink} />
             <Ionicons name="chevron-forward" size={16} color="rgba(255,255,255,0.28)" />
           </View>
-        </SmokedGlassCard>
+        </Pressable>
       </Swipeable>
-      </View>
     </View>
   );
 });
@@ -1056,8 +1068,23 @@ function FilterChip({ label, active, onPress }: { label: string; active: boolean
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: 'transparent' },
-  header: { paddingHorizontal: 20, paddingTop: 8, paddingBottom: 12 },
-  title: { marginTop: 16, fontSize: 28, lineHeight: 34, fontWeight: '700', letterSpacing: -0.6, color: luxury.textPrimary },
+  header: {
+    paddingHorizontal: 20,
+    paddingTop: 8,
+    paddingBottom: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+  },
+  title: { flex: 1, minWidth: 0, fontSize: 30, lineHeight: 36, fontWeight: '700', letterSpacing: -0.6, color: luxury.textPrimary },
+  avatarButton: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   scrollContent: { paddingBottom: 32, flexGrow: 1 },
   hero: {
     marginHorizontal: 16,
@@ -1161,8 +1188,7 @@ const styles = StyleSheet.create({
   chipTextInactive: { fontWeight: '500', color: 'rgba(247,248,250,0.58)' },
   pressed: { transform: [{ scale: 0.97 }], opacity: 0.92 },
   section: { marginHorizontal: 16, marginBottom: 22 },
-  sectionBlock: { marginHorizontal: 16 },
-  sectionBlockEnd: { marginBottom: 22 },
+  sectionBlock: { marginHorizontal: 16, marginBottom: 22 },
   sectionHeader: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1188,20 +1214,34 @@ const styles = StyleSheet.create({
     borderTopColor: luxury.borderHighlight,
     overflow: 'hidden',
   },
-  swipeClip: {
-    borderRadius: HISTORY_CARD_RADIUS,
+  sectionGroup: {
+    borderRadius: 18,
     overflow: 'hidden',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.07)',
+    borderTopColor: 'rgba(255, 255, 255, 0.11)',
+    backgroundColor: luxury.bgElevated,
   },
-  cardPiece: {
-    marginBottom: 8,
+  swipeClip: {
+    overflow: 'hidden',
+    backgroundColor: luxury.bgElevated,
   },
-  cardPieceStart: {},
-  cardPieceEnd: {},
-  divider: { height: 0 },
+  swipeFace: {
+    backgroundColor: luxury.bgElevated,
+  },
+  divider: {
+    height: StyleSheet.hairlineWidth,
+    backgroundColor: 'rgba(255, 255, 255, 0.06)',
+    marginLeft: 68,
+  },
   row: {
     flexDirection: 'row',
     alignItems: 'center',
-    padding: 14,
+    paddingVertical: 13,
+    paddingHorizontal: 14,
+    borderRadius: 0,
+    borderWidth: 0,
+    backgroundColor: luxury.bgElevated,
   },
   monogram: {
     width: 42,
@@ -1237,7 +1277,6 @@ const styles = StyleSheet.create({
     width: 76,
     marginVertical: 1,
     marginRight: 1,
-    borderRadius: HISTORY_CARD_RADIUS - 1,
     overflow: 'hidden',
     backgroundColor: theme.colors.dangerStrong,
   },
