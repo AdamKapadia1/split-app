@@ -10,6 +10,7 @@ import { AmbientScreenBackground } from '@/components/AmbientScreenBackground';
 import { AvatarBadge } from '@/components/AvatarBadge';
 import { BrushedHeroCard } from '@/components/BrushedHeroCard';
 import { CategoryIconTile } from '@/components/CategoryIconTile';
+import { MerchantLogo } from '@/components/MerchantLogo';
 import { MoneyText } from '@/components/MoneyText';
 import { PaymentSheetModal, type MarkPaidResult } from '@/components/PaymentSheetModal';
 import { StatusPill } from '@/components/StatusPill';
@@ -664,7 +665,12 @@ export default function GroupLedgerScreen() {
           }}
           style={({ pressed }) => [styles.receiptRow, pressed && styles.receiptPressed]}
         >
-          <CategoryIconTile title={name} />
+          <MerchantLogo
+            merchantName={name}
+            size={44}
+            borderRadius={14}
+            fallbackIcon={<CategoryIconTile title={name} />}
+          />
           <View style={styles.receiptCopy}>
             <View style={styles.nameRow}>
               <Text style={styles.receiptName} numberOfLines={1} ellipsizeMode="tail">{name}</Text>
@@ -1039,7 +1045,12 @@ export default function GroupLedgerScreen() {
                                   }}
                                   style={({ pressed }) => [styles.settledRow, pressed && styles.settledRowPressed]}
                                 >
-                                  <CategoryIconTile title={name} size={36} />
+                                  <MerchantLogo
+                                    merchantName={name}
+                                    size={36}
+                                    borderRadius={14}
+                                    fallbackIcon={<CategoryIconTile title={name} size={36} />}
+                                  />
                                   <View style={styles.settledCopy}>
                                     <View style={styles.nameRow}>
                                       <Text style={styles.settledName} numberOfLines={1} ellipsizeMode="tail">{name}</Text>

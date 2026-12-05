@@ -11,6 +11,7 @@ import { AccountSettingsSheet } from '@/components/AccountSettingsSheet';
 import { AmbientScreenBackground } from '@/components/AmbientScreenBackground';
 import { BrushedHeroCard } from '@/components/BrushedHeroCard';
 import { CategoryIconTile } from '@/components/CategoryIconTile';
+import { MerchantLogo } from '@/components/MerchantLogo';
 import { MoneyText } from '@/components/MoneyText';
 import { SmokedGlassCard } from '@/components/SmokedGlassCard';
 import { VelorHeader } from '@/components/VelorHeader';
@@ -973,7 +974,12 @@ const HistoryRow = memo(function HistoryRow({
           onPress={() => onOpen(item.id)}
           contentStyle={styles.row}
         >
-          <CategoryIconTile title={title} />
+          <MerchantLogo
+            merchantName={title}
+            size={44}
+            borderRadius={14}
+            fallbackIcon={<CategoryIconTile title={title} />}
+          />
           <View style={styles.copy}>
             <View style={styles.nameRow}>
               <Text style={styles.merchant} numberOfLines={1} ellipsizeMode="tail">{title}</Text>

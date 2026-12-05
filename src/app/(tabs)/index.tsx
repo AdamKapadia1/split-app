@@ -9,6 +9,7 @@ import { AmbientScreenBackground } from '@/components/AmbientScreenBackground';
 import { AvatarBadge } from '@/components/AvatarBadge';
 import { BrushedHeroCard } from '@/components/BrushedHeroCard';
 import { CategoryIconTile } from '@/components/CategoryIconTile';
+import { MerchantLogo } from '@/components/MerchantLogo';
 import { GlossyButton } from '@/components/GlossyButton';
 import { MoneyText } from '@/components/MoneyText';
 import { Skeleton } from '@/components/skeleton';
@@ -380,19 +381,25 @@ export default function HomeScreen() {
                 ) : (
                   recent.map((receipt) => {
                     const badge = historyReceiptBadge(receipt.settlement);
+                    const merchant = merchantLabel(receipt);
                     return (
                       <SmokedGlassCard
                         key={receipt.id}
-                        accessibilityLabel={merchantLabel(receipt)}
+                        accessibilityLabel={merchant}
                         onPress={() => {
                           router.push({ pathname: '/receipt/[id]', params: { id: receipt.id } });
                         }}
                         style={styles.activityWrap}
                         contentStyle={styles.activityCard}
                       >
-                        <CategoryIconTile title={merchantLabel(receipt)} />
+                        <MerchantLogo
+                          merchantName={merchant}
+                          size={44}
+                          borderRadius={14}
+                          fallbackIcon={<CategoryIconTile title={merchant} />}
+                        />
                         <View style={styles.activityCopy}>
-                          <Text style={styles.activityTitle} numberOfLines={1}>{merchantLabel(receipt)}</Text>
+                          <Text style={styles.activityTitle} numberOfLines={1}>{merchant}</Text>
                           <View style={styles.activityMetaRow}>
                             <Text style={styles.activityMeta} numberOfLines={1}>
                               {formatSmartDate(receipt.createdAt)}

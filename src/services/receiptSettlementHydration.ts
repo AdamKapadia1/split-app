@@ -190,7 +190,7 @@ async function loadShareClaims(
     if (status !== 'claimed' && status !== 'paid') continue;
     const userId = text(row.claimant_user_id);
     const guestId = text(row.guest_session_id);
-    const participantId = userId || (guestId ? `guest:${guestId}` : '');
+    const participantId = claimParticipantId(userId, guestId);
     if (!participantId) continue;
     const list = claims.get(receiptId) ?? [];
     list.push({
@@ -215,9 +215,15 @@ const PAID_LOOKUP_CONCURRENCY = 6;
 
 /**
  * People already marked paid. `receipt_share_participants` is not selectable by
- * the signed-in role; `get_receipt_ledger_summary` returns each participant's
- * `paid` flag (`is_host`, `is_paid`, or a fully paid claim). `bill_settlements`
- * status `paid` is included from the granted table.
+ * the signed-in role. Receipt Detail reads `is_paid` from `get_shared_bill`
+ * and joins it on the seat id (`claimed_by.id` or `user_id`). That RPC also
+ * rewrites share rows, so list screens stay on the read-only
+ * `get_receipt_ledger_summary`, which copies the same `is_paid` into
+ * `paid_pence` / `owed_pence` and then drops the boolean. Web-link claims are
+ * keyed `guest:${guest_session_id}` because `claimant_user_id` is null — the
+ * ledger row's `id` is the seat uuid, not that claim key. `bill_settlements`
+ * status `paid` is included from the granted table. A web guest who taps Paid
+ * leaves `bill_item_claims.status` as `claimed`.
  */
 async function loadPaidParticipantKeys(
   client: SettlementHydrationClient,
@@ -273,15 +279,24 @@ async function loadPaidParticipantKeys(
         if (result.error) throw result.error;
         const payload = result.data;
         if (!payload || typeof payload !== 'object') return;
-        const participants = (payload as { participants?: unknown }).participants;
+        const record = payload as { ok?: unknown; participants?: unknown };
+        if (record.ok === false) return;
+        const participants = record.participants;
         if (!Array.isArray(participants)) return;
         for (const person of participants) {
           if (!person || typeof person !== 'object') continue;
           const row = person as Record<string, unknown>;
-          if (row.paid !== true) continue;
+          if (!ledgerParticipantIsPaid(row)) continue;
           const userId = text(row.user_id);
           const guestId = text(row.guest_session_id);
-          remember(receiptId, text(row.id), userId, guestId ? `guest:${guestId}` : '');
+          const seatId = text(row.id);
+          remember(
+            receiptId,
+            seatId,
+            userId,
+            claimParticipantId(userId, guestId),
+            guestId ? `guest:${guestId}` : '',
+          );
         }
       } catch (error) {
         if (options?.signal?.aborted || options?.isAbandoned?.()) return;
@@ -319,6 +334,30 @@ async function loadChunks(
     logger.error('settlement-hydration', { operation: code, error });
   }
   return rows;
+}
+
+/**
+ * Same identity `loadShareClaims` stores. A signed-in claimant is their user
+ * id. A web-link guest has a null `claimant_user_id`, so the key is the session.
+ */
+function claimParticipantId(userId: string, guestSessionId: string): string {
+  if (userId) return userId;
+  if (guestSessionId) return `guest:${guestSessionId}`;
+  return '';
+}
+
+/**
+ * Receipt Detail's Paid pill is `get_shared_bill` `participants[].is_paid`.
+ * `get_receipt_ledger_summary` never returns that boolean. A guest who has
+ * paid has `owed_pence === 0` and `paid_pence` equal to their share. The host
+ * is paid either way. An explicit `paid` / `is_paid` / `paid_at` still counts.
+ */
+function ledgerParticipantIsPaid(row: Record<string, unknown>): boolean {
+  if (row.is_host === true || row.paid === true || row.is_paid === true) return true;
+  if (text(row.paid_at)) return true;
+  const owed = readPence(row.owed_pence);
+  const paid = readPence(row.paid_pence);
+  return owed === 0 && paid != null && paid > 0;
 }
 
 function readResult(value: unknown): QueryResult {
