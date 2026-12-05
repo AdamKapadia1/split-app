@@ -3,6 +3,7 @@ import * as Haptics from 'expo-haptics';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, Pressable, RefreshControl, StyleSheet, Text, TextInput, View } from 'react-native';
+import Animated, { useAnimatedStyle, type SharedValue } from 'react-native-reanimated';
 import { FlatList, ScrollView } from 'react-native-gesture-handler';
 import Swipeable from 'react-native-gesture-handler/ReanimatedSwipeable';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -921,6 +922,36 @@ const GroupedHistoryRow = memo(function GroupedHistoryRow({
   );
 });
 
+const HISTORY_CARD_RADIUS = 18;
+
+function DeleteAction({
+  translation,
+  title,
+  onPress,
+}: {
+  translation: SharedValue<number>;
+  title: string;
+  onPress: () => void;
+}) {
+  const plate = useAnimatedStyle(() => ({
+    opacity: Math.abs(translation.value) < 0.5 ? 0 : 1,
+  }));
+
+  return (
+    <Animated.View style={[styles.deletePlate, plate]}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`Delete ${title}`}
+        onPress={onPress}
+        style={styles.deleteAction}
+      >
+        <Ionicons name="trash" size={18} color={theme.colors.textPrimary} />
+        <Text style={styles.deleteLabel}>Delete</Text>
+      </Pressable>
+    </Animated.View>
+  );
+}
+
 const HistoryRow = memo(function HistoryRow({
   item,
   showDivider,
@@ -953,24 +984,23 @@ const HistoryRow = memo(function HistoryRow({
   return (
     <View>
       {showDivider ? <View style={styles.divider} /> : null}
+      <View style={styles.swipeClip}>
       <Swipeable
         friction={2}
         overshootRight={false}
         rightThreshold={40}
-        renderRightActions={() => (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={`Delete ${title}`}
+        containerStyle={styles.swipeClip}
+        renderRightActions={(_progress, translation) => (
+          <DeleteAction
+            translation={translation}
+            title={title}
             onPress={() => onDelete(item.id, title)}
-            style={styles.deleteAction}
-          >
-            <Ionicons name="trash" size={18} color={theme.colors.textPrimary} />
-            <Text style={styles.deleteLabel}>Delete</Text>
-          </Pressable>
+          />
         )}
       >
         <SmokedGlassCard
           accessibilityLabel={title}
+          radius={HISTORY_CARD_RADIUS}
           onPress={() => onOpen(item.id)}
           contentStyle={styles.row}
         >
@@ -1000,6 +1030,7 @@ const HistoryRow = memo(function HistoryRow({
           </View>
         </SmokedGlassCard>
       </Swipeable>
+      </View>
     </View>
   );
 });
@@ -1157,6 +1188,10 @@ const styles = StyleSheet.create({
     borderTopColor: luxury.borderHighlight,
     overflow: 'hidden',
   },
+  swipeClip: {
+    borderRadius: HISTORY_CARD_RADIUS,
+    overflow: 'hidden',
+  },
   cardPiece: {
     marginBottom: 8,
   },
@@ -1191,16 +1226,23 @@ const styles = StyleSheet.create({
   statusUnclaimed: { backgroundColor: luxury.warningSoft },
   statusAwaiting: { backgroundColor: theme.colors.accentSubtle },
   statusProgress: { backgroundColor: luxury.warningSoft },
-  statusText: { fontSize: 10, lineHeight: 14, fontWeight: '700', letterSpacing: 0.2 },
+  statusText: { fontSize: 10, lineHeight: 14, fontWeight: '700', letterSpacing: 0.2, fontVariant: ['tabular-nums'] },
   statusSettledText: { color: velor.mintText },
   statusOpenText: { color: velor.amber },
   statusUnclaimedText: { color: velor.amber },
   statusAwaitingText: { color: theme.colors.warning },
   statusProgressText: { color: velor.amber },
   trail: { flexDirection: 'row', alignItems: 'center', gap: 6 },
-  deleteAction: {
+  deletePlate: {
     width: 76,
+    marginVertical: 1,
+    marginRight: 1,
+    borderRadius: HISTORY_CARD_RADIUS - 1,
+    overflow: 'hidden',
     backgroundColor: theme.colors.dangerStrong,
+  },
+  deleteAction: {
+    flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
     gap: 4,

@@ -15,7 +15,7 @@ function TabBarBackdrop() {
     <View style={styles.backdrop}>
       {Platform.OS === 'ios' ? (
         <>
-          <BlurView intensity={48} tint="dark" style={StyleSheet.absoluteFill} />
+          <BlurView intensity={60} tint="dark" style={StyleSheet.absoluteFill} />
           <View pointerEvents="none" style={[StyleSheet.absoluteFill, styles.scrim]} />
         </>
       ) : (
@@ -57,8 +57,12 @@ export default function TabLayout() {
           shadowOpacity: 0,
           paddingTop: 6,
         },
-        tabBarActiveTintColor: velor.iris,
+        tabBarActiveTintColor: velor.ink,
         tabBarInactiveTintColor: velor.inactive,
+        tabBarItemStyle: {
+          paddingTop: 4,
+          justifyContent: 'center',
+        },
         tabBarLabelStyle: {
           fontSize: 11,
           fontWeight: '600',
@@ -109,7 +113,7 @@ const styles = StyleSheet.create({
     backgroundColor: velor.tabScrim,
   },
   fallback: {
-    backgroundColor: velor.tabFallback,
+    backgroundColor: 'rgba(11, 11, 18, 0.94)',
   },
   hairline: {
     position: 'absolute',
@@ -117,7 +121,7 @@ const styles = StyleSheet.create({
     left: 0,
     right: 0,
     height: 1,
-    backgroundColor: 'rgba(235, 240, 255, 0.12)',
+    backgroundColor: 'rgba(255, 255, 255, 0.08)',
   },
   scanPill: {
     minWidth: 44,

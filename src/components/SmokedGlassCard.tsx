@@ -30,7 +30,7 @@ export function SmokedGlassCard({
   radius = 18,
   disabled = false,
 }: SmokedGlassCardProps) {
-  const press = usePressSpring(0.98);
+  const press = usePressSpring(0.985);
   const shell = [
     styles.shell,
     { borderRadius: radius },
@@ -83,10 +83,12 @@ const styles = StyleSheet.create({
   shell: {
     overflow: 'hidden',
     borderWidth: 1,
-    borderColor: velor.rim,
+    borderColor: 'rgba(255, 255, 255, 0.06)',
+    borderTopColor: 'rgba(255, 255, 255, 0.09)',
   },
   highlighted: {
     borderColor: velor.iris,
+    borderTopColor: velor.iris,
   },
   hairline: {
     position: 'absolute',

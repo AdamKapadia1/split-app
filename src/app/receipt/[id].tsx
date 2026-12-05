@@ -1,7 +1,8 @@
 import { Ionicons } from '@expo/vector-icons';
 import * as Clipboard from 'expo-clipboard';
-import { Image } from 'expo-image';
 import * as Haptics from 'expo-haptics';
+import { Image } from 'expo-image';
+import { LinearGradient } from 'expo-linear-gradient';
 import { Stack, useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { useForegroundRefresh } from '@/hooks/useForegroundRefresh';
 import { memo, useCallback, useEffect, useRef, useState } from 'react';
@@ -10,7 +11,9 @@ import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 
 import { AmbientScreenBackground } from '@/components/AmbientScreenBackground';
 import { AvatarBadge } from '@/components/AvatarBadge';
+import { CategoryIconTile } from '@/components/CategoryIconTile';
 import { GlossyButton } from '@/components/GlossyButton';
+import { MerchantLogo } from '@/components/MerchantLogo';
 import { MoneyText } from '@/components/MoneyText';
 import { useSplitRealtime } from '@/hooks/useSplitRealtime';
 import { useSupabaseSession } from '@/lib/use-session';
@@ -977,9 +980,12 @@ export default function ReceiptLedgerScreen() {
     tipPence: toMinorUnits(Number(receipt.tip_amount || 0)),
     totalPence: receiptTotalMinor,
   });
-  const claimedProgress = settlement.totalItemsCount === 0
-    ? 0
-    : Math.round((settlement.claimedItemsCount / settlement.totalItemsCount) * 100);
+  const totalPence = settlement.totalCents;
+  const amountLeftPence = settlement.amountLeftCents;
+  const claimedOrPaidRatio = totalPence > 0
+    ? Math.min(1, Math.max(0, (totalPence - amountLeftPence) / totalPence))
+    : 0;
+  const progressSettled = claimedOrPaidRatio >= 1;
   const vatLine = vatCaption(summary.vatPence, summary.grandTotalPence);
 
   async function refreshSubtotal(nextItems: Item[]) {
@@ -1133,7 +1139,14 @@ export default function ReceiptLedgerScreen() {
           <Pressable accessibilityRole="button" accessibilityLabel="Back" onPress={goBack} hitSlop={12}>
             <Ionicons name="chevron-back" size={22} color={theme.colors.textPrimary} />
           </Pressable>
-          <View style={styles.headerCenter}>
+          <View style={styles.headerIdentity}>
+            <MerchantLogo
+              merchantName={merchantName}
+              size={36}
+              borderRadius={10}
+              fallbackIcon={<CategoryIconTile title={merchantName} size={36} />}
+            />
+            <View style={styles.headerCenter}>
             <Text style={styles.headerTitle} numberOfLines={1}>{merchantName}</Text>
             {showCheckDate ? (
               <Pressable
@@ -1147,6 +1160,7 @@ export default function ReceiptLedgerScreen() {
               <Text style={styles.headerDate} numberOfLines={1}>{dateLabel ?? receiptDate}</Text>
             )}
             {archived ? <Text style={styles.readOnly}>Settled · read only</Text> : null}
+            </View>
           </View>
           <Pressable
             accessibilityRole="button"
@@ -1176,6 +1190,14 @@ export default function ReceiptLedgerScreen() {
         )}
       >
         <View style={styles.heroCard}>
+          <LinearGradient
+            pointerEvents="none"
+            colors={['rgba(99, 102, 241, 0.08)', 'rgba(129, 140, 248, 0.06)', 'rgba(9, 9, 15, 0)']}
+            start={{ x: 0, y: 0 }}
+            end={{ x: 0.85, y: 1 }}
+            style={StyleSheet.absoluteFill}
+          />
+          <View style={styles.heroCardInner}>
           <Text style={styles.heroMeta}>{`Total ${formatPence(settlement.totalCents)} · Paid by ${payerName}`}</Text>
           {tableLabel ? <Text style={styles.tableChip}>{tableLabel}</Text> : null}
           <View style={styles.heroFigureRow}>
@@ -1214,18 +1236,37 @@ export default function ReceiptLedgerScreen() {
               </Text>
             </Pressable>
           </View>
-          <View style={styles.progressTrackWide}>
-            <View style={[styles.progressFillWide, { width: `${claimedProgress}%` }]} />
+          <View
+            accessibilityRole="progressbar"
+            accessibilityValue={{ min: 0, max: 1, now: claimedOrPaidRatio }}
+            style={styles.progressTrackWide}
+          >
+            <LinearGradient
+              colors={progressSettled ? ['#10B981', '#10B981'] : ['#6366F1', '#818CF8']}
+              start={{ x: 0, y: 0.5 }}
+              end={{ x: 1, y: 0.5 }}
+              style={[styles.progressFillWide, { width: `${claimedOrPaidRatio * 100}%` }]}
+            />
           </View>
           <View style={styles.progressMetaRow}>
             <Text style={styles.progressMeta}>{`${settlement.claimedItemsCount} of ${settlement.totalItemsCount} items claimed`}</Text>
             <Text style={[styles.progressMeta, styles.progressMetaEnd]}>{settlement.subLabel}</Text>
           </View>
           {showHeroShare ? (
-            <Pressable accessibilityRole="button" accessibilityLabel="Share split link" disabled={sharing} onPress={() => { void shareSplit(); }} style={styles.heroShare}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Share split link"
+              disabled={sharing}
+              onPress={() => {
+                void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                void shareSplit();
+              }}
+              style={({ pressed }) => [styles.heroShare, pressed && styles.heroSharePressed]}
+            >
               <Text style={styles.heroShareText}>{sharing ? 'Sharing…' : 'Share Split Link'}</Text>
             </Pressable>
           ) : null}
+          </View>
         </View>
         {needsReview ? (
           <Pressable accessibilityRole="button" accessibilityLabel="Inspect bill total" onPress={() => setInspectingTotal(true)} style={styles.reviewBanner}>
@@ -1675,7 +1716,8 @@ const styles = StyleSheet.create({
   },
   backRow: { flexDirection: 'row', alignItems: 'center', gap: 2 },
   backLabel: { ...theme.typography.body, color: theme.colors.textSecondary },
-  headerCenter: { flex: 1, minWidth: 0, marginHorizontal: 12 },
+  headerIdentity: { flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 10, marginLeft: 8 },
+  headerCenter: { flex: 1, minWidth: 0 },
   headerTitle: { fontSize: 16, lineHeight: 20, fontWeight: '600', color: theme.colors.textPrimary },
   headerDate: { marginTop: 1, fontSize: 12, lineHeight: 16, color: theme.colors.textMuted },
   checkDate: { marginTop: 1, fontSize: 12, lineHeight: 16, color: theme.colors.warning, fontWeight: '700' },
@@ -1996,7 +2038,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   headcountPillOn: { borderColor: theme.colors.accent, backgroundColor: theme.colors.accentSubtle },
-  headcountText: { color: theme.colors.textPrimary, fontSize: 13, fontWeight: '700' },
+  headcountText: { color: theme.colors.textPrimary, fontSize: 13, fontWeight: '700', fontVariant: ['tabular-nums'] },
   barError: { color: theme.colors.danger, fontSize: 13, lineHeight: 18, marginBottom: 8 },
   cta: { marginTop: 0 },
   ctaReady: { backgroundColor: theme.colors.accent },
@@ -2022,9 +2064,15 @@ const styles = StyleSheet.create({
   heroCard: {
     marginHorizontal: 16,
     marginBottom: 12,
-    padding: 16,
     borderRadius: 18,
     backgroundColor: theme.colors.surface,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.09)',
+    borderTopColor: 'rgba(255, 255, 255, 0.14)',
+    overflow: 'hidden',
+  },
+  heroCardInner: {
+    padding: 16,
     gap: 8,
   },
   heroMeta: { color: theme.colors.textSecondary, fontSize: 13, fontWeight: '600', fontVariant: ['tabular-nums'] },
@@ -2047,7 +2095,7 @@ const styles = StyleSheet.create({
   statusPillUnclaimed: { backgroundColor: theme.colors.warningSubtle },
   statusPillAwaiting: { backgroundColor: theme.colors.accentSubtle },
   statusPillSettled: { backgroundColor: theme.colors.positiveSubtle },
-  statusPillText: { fontSize: 12, fontWeight: '700', textAlign: 'center' },
+  statusPillText: { fontSize: 12, fontWeight: '700', textAlign: 'center', fontVariant: ['tabular-nums'] },
   statusPillTextNeutral: { color: theme.colors.accent },
   statusPillTextWarning: { color: theme.colors.warning },
   statusPillTextAwaiting: { color: theme.colors.warning },
@@ -2071,8 +2119,8 @@ const styles = StyleSheet.create({
     borderColor: theme.colors.dangerBorder,
   },
   confirmErrorText: { color: theme.colors.danger, fontSize: 13, lineHeight: 18, fontWeight: '600' },
-  progressTrackWide: { height: 5, borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.08)', overflow: 'hidden' },
-  progressFillWide: { height: 5, borderRadius: 999, backgroundColor: theme.colors.accent },
+  progressTrackWide: { height: 6, borderRadius: 999, backgroundColor: 'rgba(255, 255, 255, 0.08)', overflow: 'hidden' },
+  progressFillWide: { height: 6, borderRadius: 999 },
   progressMetaRow: { flexDirection: 'row', justifyContent: 'space-between', gap: 12 },
   progressMeta: { flex: 1, color: theme.colors.textSecondary, fontSize: 12, fontVariant: ['tabular-nums'] },
   heroShare: {
@@ -2083,6 +2131,7 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: 'rgba(255,255,255,0.08)',
   },
+  heroSharePressed: { opacity: 0.88, transform: [{ scale: 0.985 }] },
   heroShareText: { color: theme.colors.textPrimary, fontSize: 15, fontWeight: '700' },
   reviewBanner: {
     marginHorizontal: 16,
@@ -2109,6 +2158,9 @@ const styles = StyleSheet.create({
     marginBottom: 16,
     borderRadius: 16,
     backgroundColor: theme.colors.surface,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.06)',
+    borderTopColor: 'rgba(255, 255, 255, 0.09)',
     overflow: 'hidden',
   },
   settlementRow: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 16, paddingVertical: 12 },
@@ -2126,7 +2178,7 @@ const styles = StyleSheet.create({
   breakdownLabel: { color: theme.colors.textSecondary, fontSize: 14 },
   breakdownLabelStrong: { color: theme.colors.textPrimary, fontWeight: '700' },
   breakdownAmount: { color: theme.colors.textSecondary, fontSize: 14, fontVariant: ['tabular-nums'] },
-  breakdownAmountStrong: { color: theme.colors.textPrimary, fontSize: 16, fontWeight: '700' },
+  breakdownAmountStrong: { color: theme.colors.textPrimary, fontSize: 16, fontWeight: '700', fontVariant: ['tabular-nums'] },
   breakdownCaption: { color: theme.colors.textMuted, fontSize: 12, paddingHorizontal: 16, paddingBottom: 14 },
   adjustmentPreview: { color: theme.colors.textSecondary, fontSize: 13, fontVariant: ['tabular-nums'], textAlign: 'center' },
   sheetScrim: { flex: 1, justifyContent: 'flex-end', backgroundColor: theme.colors.scrim },

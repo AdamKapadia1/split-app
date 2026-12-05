@@ -84,10 +84,11 @@ function MerchantLogoComponent({
               current.url === logoUrl ? { url: logoUrl, loaded: true, error: false } : current
             ));
           }}
-          resizeMode="contain"
+          resizeMode="cover"
           source={{ uri: logoUrl }}
           style={styles.image}
         />
+        <View pointerEvents="none" style={[styles.rim, { borderRadius }]} />
       </View>
     </View>
   );
@@ -103,12 +104,17 @@ const styles = StyleSheet.create({
   },
   plate: {
     ...StyleSheet.absoluteFill,
-    backgroundColor: '#F8FAFC',
+    backgroundColor: '#FFFFFF',
     overflow: 'hidden',
-    padding: 3,
+    padding: 0,
   },
   image: {
     width: '100%',
     height: '100%',
+  },
+  rim: {
+    ...StyleSheet.absoluteFill,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.10)',
   },
 });

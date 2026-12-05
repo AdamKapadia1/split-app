@@ -41,7 +41,7 @@ export function GlossyButton({
   accessibilityLabel,
   style,
 }: GlossyButtonProps) {
-  const press = usePressSpring(0.975);
+  const press = usePressSpring(0.985);
   const iris = variant === 'iris';
   const ink = labelColor ?? (iris ? velor.irisInk : velor.ink);
   const blocked = disabled || loading;

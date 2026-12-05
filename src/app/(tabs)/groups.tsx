@@ -1,5 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
+import { LinearGradient } from 'expo-linear-gradient';
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { ActivityIndicator, Alert, KeyboardAvoidingView, Modal, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
@@ -441,7 +442,14 @@ const EMPTY_GROUP_SETTLEMENT = deriveGroupSettlementState([]);
 
 function BannerShell({ children, waiting = false }: { children: ReactNode; waiting?: boolean }) {
   return (
-    <SmokedGlassCard style={[styles.banner, waiting ? styles.bannerWaiting : null]} contentStyle={styles.bannerInner}>
+    <SmokedGlassCard style={[styles.banner, styles.bannerHero, waiting ? styles.bannerWaiting : null]} contentStyle={styles.bannerInner}>
+      <LinearGradient
+        pointerEvents="none"
+        colors={['rgba(99, 102, 241, 0.08)', 'rgba(129, 140, 248, 0.06)', 'rgba(9, 9, 15, 0)']}
+        start={{ x: 0, y: 0 }}
+        end={{ x: 1, y: 1 }}
+        style={StyleSheet.absoluteFill}
+      />
       {children}
     </SmokedGlassCard>
   );
@@ -618,8 +626,15 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     gap: 12,
   },
+  bannerHero: {
+    overflow: 'hidden',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.09)',
+    borderTopColor: 'rgba(255, 255, 255, 0.14)',
+  },
   bannerWaiting: {
     borderColor: 'rgba(255, 181, 71, 0.34)',
+    borderTopColor: 'rgba(255, 181, 71, 0.46)',
   },
   bannerWaitingText: { color: '#FDE68A', fontWeight: '600' },
   warningHalo: {
@@ -683,7 +698,7 @@ const styles = StyleSheet.create({
   avatarStack: { flexDirection: 'row', alignItems: 'center' },
   avatarCutout: { borderWidth: 2, borderColor: luxury.bgElevated, borderRadius: 999 },
   avatarOverlap: { marginLeft: -6 },
-  memberCount: { flex: 1, fontSize: 12, lineHeight: 16, color: 'rgba(247,248,250,0.52)' },
+  memberCount: { flex: 1, fontSize: 12, lineHeight: 16, color: 'rgba(247,248,250,0.52)', fontVariant: ['tabular-nums'] },
   memberSkeleton: { width: 96, height: 14, borderRadius: 7, backgroundColor: theme.colors.surfaceElevated },
   syncing: { marginTop: 4, color: theme.colors.accent, fontSize: 12, fontWeight: '600' },
   trail: { flexDirection: 'row', alignItems: 'center', gap: 8 },
@@ -717,7 +732,9 @@ const styles = StyleSheet.create({
     borderRadius: 20,
     backgroundColor: '#131624',
     borderWidth: 1,
-    borderColor: velor.rim,
+    borderColor: 'rgba(255, 255, 255, 0.06)',
+    borderTopColor: 'rgba(255, 255, 255, 0.09)',
+    overflow: 'hidden',
     alignItems: 'center',
   },
   emptyCta: {

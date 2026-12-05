@@ -2,7 +2,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { type ReactNode } from 'react';
 import { StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
 
-import { heroFill, heroSheen, platinumRim, toneWash, type VelorTone } from '@/theme/velorVisuals';
+import { heroFill, heroSheen, toneWash, type VelorTone } from '@/theme/velorVisuals';
 
 type BrushedHeroCardProps = {
   children: ReactNode;
@@ -19,21 +19,24 @@ export function BrushedHeroCard({
   contentStyle,
   radius = 24,
 }: BrushedHeroCardProps) {
-  const innerRadius = radius - 1;
+  const innerRadius = Math.max(radius - 1, 0);
 
   return (
-    <LinearGradient
-      colors={platinumRim}
-      start={{ x: 0, y: 0 }}
-      end={{ x: 1, y: 1 }}
-      style={[styles.rim, { borderRadius: radius, padding: 1 }, style]}
-    >
+    <View style={[styles.shell, { borderRadius: radius }, style]}>
       <LinearGradient
         colors={heroFill}
         start={{ x: 0, y: 0 }}
         end={{ x: 1, y: 1 }}
         style={[styles.fill, { borderRadius: innerRadius }]}
       >
+        <LinearGradient
+          pointerEvents="none"
+          colors={['rgba(99, 102, 241, 0.08)', 'rgba(129, 140, 248, 0.06)', 'rgba(5, 6, 11, 0)']}
+          locations={[0, 0.38, 1]}
+          start={{ x: 0, y: 0 }}
+          end={{ x: 0.85, y: 0.9 }}
+          style={StyleSheet.absoluteFill}
+        />
         <LinearGradient
           pointerEvents="none"
           colors={heroSheen}
@@ -53,13 +56,16 @@ export function BrushedHeroCard({
         ) : null}
         <View style={contentStyle}>{children}</View>
       </LinearGradient>
-    </LinearGradient>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
-  rim: {
+  shell: {
     overflow: 'hidden',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.09)',
+    borderTopColor: 'rgba(255, 255, 255, 0.14)',
   },
   fill: {
     overflow: 'hidden',

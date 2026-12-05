@@ -73,6 +73,13 @@ function merchantLabel(receipt: HomeFeedReceipt) {
   return restaurant || 'Receipt';
 }
 
+function recentSplitMeta(createdAt: string, groupName: string | null | undefined) {
+  const when = formatSmartDate(createdAt);
+  const group = typeof groupName === 'string' ? groupName.trim() : '';
+  if (group) return when ? `${when} · ${group}` : group;
+  return when || 'Link';
+}
+
 function relativeDate(iso: string) {
   const then = Date.parse(iso);
   if (!Number.isFinite(then)) return '';
@@ -401,10 +408,8 @@ export default function HomeScreen() {
                         <View style={styles.activityCopy}>
                           <Text style={styles.activityTitle} numberOfLines={1}>{merchant}</Text>
                           <View style={styles.activityMetaRow}>
-                            <Text style={styles.activityMeta} numberOfLines={1}>
-                              {formatSmartDate(receipt.createdAt)}
-                              {' · '}
-                              {receipt.groupName?.trim() || 'Shared split'}
+                            <Text style={styles.activityMeta} numberOfLines={1} ellipsizeMode="tail">
+                              {recentSplitMeta(receipt.createdAt, receipt.groupName)}
                             </Text>
                             <BalanceStatusPill label={badge.label} settled={badge.tone === 'settled'} />
                           </View>
@@ -748,7 +753,9 @@ const styles = StyleSheet.create({
     backgroundColor: CARD,
     borderRadius: 16,
     borderWidth: 1,
-    borderColor: BORDER,
+    borderColor: 'rgba(255, 255, 255, 0.06)',
+    borderTopColor: 'rgba(255, 255, 255, 0.09)',
+    overflow: 'hidden',
     paddingHorizontal: 12,
     paddingVertical: 12,
     marginBottom: 8,
@@ -794,9 +801,10 @@ const styles = StyleSheet.create({
   },
   activityCopy: { flex: 1, minWidth: 0 },
   activityTitle: { fontSize: 15, lineHeight: 20, fontWeight: '600', color: luxury.textPrimary },
-  activityMetaRow: { marginTop: 4, flexDirection: 'row', alignItems: 'center', gap: 8 },
-  activityMeta: { flexShrink: 1, fontSize: 12, lineHeight: 16, color: luxury.textSecondary },
+  activityMetaRow: { marginTop: 4, flexDirection: 'row', alignItems: 'center', gap: 8, minWidth: 0 },
+  activityMeta: { flexGrow: 1, flexShrink: 1, minWidth: 0, fontSize: 12, lineHeight: 16, color: luxury.textSecondary },
   statusPill: {
+    flexShrink: 0,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
@@ -814,7 +822,7 @@ const styles = StyleSheet.create({
   },
   statusSettled: { backgroundColor: luxury.positiveSoft },
   statusOpen: { backgroundColor: luxury.warningSoft },
-  statusText: { fontSize: 10, lineHeight: 14, fontWeight: '700', letterSpacing: 0.2 },
+  statusText: { fontSize: 10, lineHeight: 14, fontWeight: '700', letterSpacing: 0.2, fontVariant: ['tabular-nums'] },
   statusSettledText: { color: luxury.positive },
   statusOpenText: { color: luxury.warning },
   activityAmount: { fontSize: 16, lineHeight: 20, fontWeight: '700', color: '#FFFFFF', fontVariant: ['tabular-nums'] },
@@ -822,7 +830,9 @@ const styles = StyleSheet.create({
     backgroundColor: CARD,
     borderRadius: 16,
     borderWidth: 1,
-    borderColor: BORDER,
+    borderColor: 'rgba(255, 255, 255, 0.06)',
+    borderTopColor: 'rgba(255, 255, 255, 0.09)',
+    overflow: 'hidden',
     paddingHorizontal: 20,
     paddingVertical: 28,
     alignItems: 'center',
