@@ -54,6 +54,7 @@ it('normalizes diacritics, apostrophes, ampersand chains, and trailing receipt n
   assertEqual(normalizeMerchantName('Tesco Express'), 'tesco');
   assertEqual(normalizeMerchantName("Sainsbury's Local"), 'sainsburys');
   assertEqual(normalizeMerchantName('Tesco #204'), 'tesco');
+  assertEqual(normalizeMerchantName('JO MALONE #104'), 'jo malone');
 });
 
 it('resolves exact and noisy uk merchant names', () => {

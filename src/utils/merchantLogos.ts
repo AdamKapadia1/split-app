@@ -1,6 +1,7 @@
 /**
  * Resolves a Brandfetch logo URL from a receipt merchant name.
- * Unknown names and a missing client id return null so rows keep their category icon.
+ * Known UK chains resolve synchronously. Unknown names stay null here so search
+ * can run separately, and a missing client id keeps the row on its fallback.
  */
 
 const CACHE_LIMIT = 500;
@@ -226,6 +227,17 @@ type Matcher = {
 };
 
 const resolutionCache = new Map<string, string | null>();
+const GENERIC_MERCHANT_NAMES = new Set(['receipt', 'bill', 'unknown']);
+const MONOGRAM_SURFACES = [
+  '#12151F',
+  '#161A26',
+  '#1A1E2C',
+  '#141824',
+  '#1C2030',
+  '#151926',
+  '#181622',
+  '#131A24',
+] as const;
 
 function foldLatin(value: string): string {
   return value
@@ -304,10 +316,45 @@ function writeCache(key: string, value: string | null): string | null {
   return value;
 }
 
-function brandfetchClientId(): string | null {
+export function brandfetchClientId(): string | null {
   const raw = process.env.EXPO_PUBLIC_BRANDFETCH_CLIENT_ID;
   const trimmed = raw?.trim() ?? '';
   return trimmed ? trimmed : null;
+}
+
+export function brandfetchIconUrl(domain: string, clientId: string): string {
+  return `https://cdn.brandfetch.io/domain/${encodeURIComponent(domain)}/w/128/h/128/fallback/404/icon?c=${encodeURIComponent(clientId)}`;
+}
+
+export function isGenericMerchantName(input?: string | null): boolean {
+  const name = normalizeMerchantName(input);
+  return name.length === 0 || GENERIC_MERCHANT_NAMES.has(name);
+}
+
+export function merchantMonogram(input?: string | null): string {
+  const phrase = normalizeMerchantName(input);
+  if (!phrase || GENERIC_MERCHANT_NAMES.has(phrase)) return '';
+  const words = phrase
+    .split(' ')
+    .map((word) => word.replace(/[^a-z0-9]/g, ''))
+    .filter((word) => word.length > 0);
+  const first = words[0];
+  if (!first) return '';
+  if (words.length === 1) return first.slice(0, 2).toUpperCase();
+  const second = words[1];
+  if (!second) return first.slice(0, 2).toUpperCase();
+  return `${first.charAt(0)}${second.charAt(0)}`.toUpperCase();
+}
+
+export function monogramSurfaceColor(input?: string | null): string {
+  const seed = normalizeMerchantName(input) || 'velor';
+  let hash = 2166136261;
+  for (let index = 0; index < seed.length; index += 1) {
+    hash ^= seed.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  const surface = MONOGRAM_SURFACES[(hash >>> 0) % MONOGRAM_SURFACES.length];
+  return surface ?? MONOGRAM_SURFACES[0];
 }
 
 const exactDomains = new Map<string, string>();
@@ -391,5 +438,5 @@ export function getMerchantLogoUrl(merchantName?: string | null, explicitDomain?
   if (!clientId) return null;
   const domain = resolveMerchantDomain(merchantName, explicitDomain);
   if (!domain) return null;
-  return `https://cdn.brandfetch.io/domain/${encodeURIComponent(domain)}/w/128/h/128/fallback/404/icon?c=${encodeURIComponent(clientId)}`;
+  return brandfetchIconUrl(domain, clientId);
 }
