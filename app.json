@@ -8,6 +8,11 @@
     "scheme": "splitapp",
     "userInterfaceStyle": "dark",
     "ios": {
+      "icon": {
+        "light": "./assets/images/icon.png",
+        "dark": "./assets/icon-dark.png",
+        "tinted": "./assets/icon-tinted.png"
+      },
       "bundleIdentifier": "com.adamkapadia.splitapp",
       "associatedDomains": [
         "applinks:velor-pay.vercel.app"
@@ -60,8 +65,9 @@
     },
     "android": {
       "adaptiveIcon": {
-        "backgroundColor": "#050609",
-        "foregroundImage": "./assets/images/splash-icon.png"
+        "backgroundColor": "#07070C",
+        "foregroundImage": "./assets/images/adaptive-icon.png",
+        "monochromeImage": "./assets/images/adaptive-monochrome.png"
       },
       "predictiveBackGestureEnabled": false
     },
