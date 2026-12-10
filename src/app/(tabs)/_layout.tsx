@@ -1,14 +1,10 @@
-import { Ionicons } from '@expo/vector-icons';
 import { BlurView } from 'expo-blur';
 import { Tabs } from 'expo-router';
 import { Platform, StyleSheet, View } from 'react-native';
 
+import { TabGlyph } from '@/components/TabGlyph';
 import { velor } from '@/theme/velorVisuals';
 import { hapticSelection } from '@/utils/haptics';
-
-function tabIconColor(color: unknown) {
-  return typeof color === 'string' ? color : velor.inactive;
-}
 
 function TabBarBackdrop() {
   return (
@@ -29,7 +25,7 @@ function TabBarBackdrop() {
 function ScanTabIcon({ focused }: { focused: boolean }) {
   return (
     <View style={[styles.scanPill, focused ? styles.scanPillActive : null]}>
-      <Ionicons name="camera-outline" size={18} color={focused ? velor.ink : '#C5CDFF'} />
+      <TabGlyph focused={focused} name="scan" size={18} />
     </View>
   );
 }
@@ -75,21 +71,21 @@ export default function TabLayout() {
         name="index"
         options={{
           title: 'Home',
-          tabBarIcon: ({ color }) => <Ionicons name="home-outline" size={22} color={tabIconColor(color)} />,
+          tabBarIcon: ({ focused }) => <TabGlyph focused={focused} name="home" />,
         }}
       />
       <Tabs.Screen
         name="groups"
         options={{
           title: 'Groups',
-          tabBarIcon: ({ color }) => <Ionicons name="people-outline" size={22} color={tabIconColor(color)} />,
+          tabBarIcon: ({ focused }) => <TabGlyph focused={focused} name="groups" />,
         }}
       />
       <Tabs.Screen
         name="history"
         options={{
           title: 'History',
-          tabBarIcon: ({ color }) => <Ionicons name="receipt-outline" size={22} color={tabIconColor(color)} />,
+          tabBarIcon: ({ focused }) => <TabGlyph focused={focused} name="history" />,
         }}
       />
       <Tabs.Screen

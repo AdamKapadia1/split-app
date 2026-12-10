@@ -1,8 +1,7 @@
 import { useEffect, useState } from 'react';
-import { AppState, StyleSheet, Text, View } from 'react-native';
+import { AppState, StyleSheet, View } from 'react-native';
 
-import { APP_NAME } from '@/constants/brand';
-import { theme } from '@/theme/theme';
+import { VelorSplash } from '@/components/VelorLogo';
 
 export function PrivacyShield() {
   const [covered, setCovered] = useState(AppState.currentState === 'inactive' || AppState.currentState === 'background');
@@ -18,7 +17,7 @@ export function PrivacyShield() {
 
   return (
     <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={styles.shield}>
-      <Text style={styles.mark}>{APP_NAME}</Text>
+      <VelorSplash />
     </View>
   );
 }
@@ -28,15 +27,5 @@ const styles = StyleSheet.create({
     ...StyleSheet.absoluteFill,
     zIndex: 1000,
     elevation: 1000,
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: theme.colors.canvas,
-  },
-  mark: {
-    fontSize: 22,
-    lineHeight: 28,
-    fontWeight: '700',
-    letterSpacing: -0.4,
-    color: theme.colors.textPrimary,
   },
 });

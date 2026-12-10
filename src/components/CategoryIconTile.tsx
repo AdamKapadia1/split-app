@@ -1,6 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import { StyleSheet, View } from 'react-native';
 
+import { GroupCategoryIcon } from '@/components/GroupCategoryIcon';
 import { velor } from '@/theme/velorVisuals';
 
 type IonName = keyof typeof Ionicons.glyphMap;
@@ -16,14 +17,6 @@ const FALLBACK: CategoryVisual = {
   wash: 'rgba(124, 140, 255, 0.14)',
   ink: '#C5CDFF',
 };
-
-const GROUP_TINTS: readonly CategoryVisual[] = [
-  { icon: 'people', wash: 'rgba(124, 140, 255, 0.16)', ink: '#C5CDFF' },
-  { icon: 'people', wash: 'rgba(46, 229, 157, 0.14)', ink: '#8EF0C8' },
-  { icon: 'people', wash: 'rgba(96, 156, 255, 0.16)', ink: '#B7D2FF' },
-  { icon: 'people', wash: 'rgba(176, 146, 255, 0.16)', ink: '#D4C6FF' },
-  { icon: 'people', wash: 'rgba(212, 184, 122, 0.16)', ink: '#E6D4A8' },
-];
 
 function includes(title: string, words: readonly string[]) {
   return words.some((word) => title.includes(word));
@@ -66,14 +59,6 @@ export function categoryVisual(title: string): CategoryVisual {
   return FALLBACK;
 }
 
-function tintIndex(seed: string) {
-  let hash = 0;
-  for (let index = 0; index < seed.length; index += 1) {
-    hash = (hash * 31 + seed.charCodeAt(index)) >>> 0;
-  }
-  return hash % GROUP_TINTS.length;
-}
-
 type TileProps = {
   icon: IonName;
   wash: string;
@@ -105,10 +90,8 @@ export function CategoryIconTile({ title, size = 44 }: { title: string; size?: n
   return <IconTile icon={visual.icon} wash={visual.wash} ink={visual.ink} size={size} />;
 }
 
-export function GroupIconTile({ id, name, size = 44 }: { id?: string; name?: string; size?: number }) {
-  const seed = (id && id.trim()) || (name && name.trim()) || 'group';
-  const visual = GROUP_TINTS[tintIndex(seed)] ?? GROUP_TINTS[0];
-  return <IconTile icon={visual.icon} wash={visual.wash} ink={visual.ink} size={size} />;
+export function GroupIconTile({ id, name, size = 46 }: { id?: string; name?: string; size?: number }) {
+  return <GroupCategoryIcon name={name ?? ''} seed={id} size={size} />;
 }
 
 const styles = StyleSheet.create({

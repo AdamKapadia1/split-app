@@ -3,6 +3,7 @@ import * as Haptics from 'expo-haptics';
 import { useEffect, useState } from 'react';
 import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
+import { GroupCategoryIcon } from '@/components/GroupCategoryIcon';
 import { supabase } from '@/lib/supabase';
 import { theme } from '@/theme/theme';
 
@@ -38,7 +39,7 @@ export function GroupSelectorSheet({ visible, onSelect, onCancel }: { visible: b
     onSelect(groupId);
   };
 
-  const options = [{ id: null, name: 'Personal Expense', icon: 'person-outline' as const }, ...groups.map((group) => ({ id: group.id, name: group.name, icon: 'people-outline' as const }))];
+  const options = [{ id: null, name: 'Personal Expense' }, ...groups.map((group) => ({ id: group.id, name: group.name }))];
 
   return (
     <Modal visible={visible} animationType="slide" transparent statusBarTranslucent>
@@ -62,9 +63,13 @@ export function GroupSelectorSheet({ visible, onSelect, onCancel }: { visible: b
                       onPress={() => handleSelect(option.id)}
                       style={({ pressed }) => [styles.optionRow, pressed && styles.optionPressed]}
                     >
-                      <View style={styles.iconWrap}>
-                        <Ionicons name={option.icon} size={18} color={theme.colors.accent} />
-                      </View>
+                      {option.id ? (
+                        <GroupCategoryIcon name={option.name} seed={option.id} size={40} />
+                      ) : (
+                        <View style={styles.iconWrap}>
+                          <Ionicons name="person-outline" size={18} color={theme.colors.accent} />
+                        </View>
+                      )}
                       <Text style={styles.optionText} numberOfLines={1}>{option.name}</Text>
                       <Ionicons name="chevron-forward" size={16} color={theme.colors.textMuted} />
                     </Pressable>

@@ -5,12 +5,13 @@ import * as Notifications from 'expo-notifications';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Platform, StyleSheet, View } from 'react-native';
+import { Platform, StyleSheet } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 
 import { AppErrorBoundary } from '@/components/AppErrorBoundary';
 import { AppLockGate } from '@/components/AppLockGate';
 import { PrivacyShield } from '@/components/PrivacyShield';
+import { VelorSplash } from '@/components/VelorLogo';
 import { Colors } from '@/constants/theme';
 import { theme } from '@/theme/theme';
 import { useSupabaseSession } from '@/lib/use-session';
@@ -110,11 +111,7 @@ function RootNavigator() {
   }, [userId]);
 
   if (!ready) {
-    return (
-      <View style={styles.boot}>
-        <ActivityIndicator color="#8B95FF" />
-      </View>
-    );
+    return <VelorSplash />;
   }
 
   return (
@@ -146,9 +143,7 @@ function RootNavigator() {
           <SettlementNudgeLinks userId={userId} />
         </>
       ) : (
-        <View style={styles.boot}>
-          <ActivityIndicator color="#8B95FF" />
-        </View>
+        <VelorSplash />
       )}
     </AppLockGate>
   );
@@ -206,10 +201,4 @@ export default wrapRoot(RootLayout);
 
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: theme.colors.canvas },
-  boot: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: '#05060B',
-  },
 });

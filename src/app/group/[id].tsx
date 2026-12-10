@@ -10,6 +10,7 @@ import { AmbientScreenBackground } from '@/components/AmbientScreenBackground';
 import { AvatarBadge } from '@/components/AvatarBadge';
 import { BrushedHeroCard } from '@/components/BrushedHeroCard';
 import { CategoryIconTile } from '@/components/CategoryIconTile';
+import { GroupCategoryIcon } from '@/components/GroupCategoryIcon';
 import { MerchantLogo } from '@/components/MerchantLogo';
 import { MoneyText } from '@/components/MoneyText';
 import { PaymentSheetModal, type MarkPaidResult } from '@/components/PaymentSheetModal';
@@ -747,7 +748,10 @@ export default function GroupLedgerScreen() {
           }
         >
           <BrushedHeroCard tone={heroTone} style={styles.heroCard} contentStyle={styles.hero}>
-            <Text accessibilityRole="header" style={styles.groupName} numberOfLines={2}>{groupName}</Text>
+            <View style={styles.heroTitle}>
+              <GroupCategoryIcon name={groupName} size={46} />
+              <Text accessibilityRole="header" style={[styles.groupName, styles.heroName]} numberOfLines={2}>{groupName}</Text>
+            </View>
             <Text style={styles.heroLabel}>Total group spend</Text>
             <MoneyText amountMinor={totalSpendMinor} size="hero" splitDecimals />
             <PersonalStanding balance={personalStanding} />
@@ -1241,7 +1245,9 @@ const styles = StyleSheet.create({
   scrollContent: { paddingBottom: 24 },
   heroCard: { marginHorizontal: 16, marginTop: 4 },
   hero: { paddingHorizontal: 20, paddingTop: 16, paddingBottom: 18 },
+  heroTitle: { flexDirection: 'row', alignItems: 'center', gap: 12, marginBottom: 16 },
   groupName: { ...theme.typography.screenTitle, color: theme.colors.textPrimary, marginBottom: 16 },
+  heroName: { flex: 1, minWidth: 0, marginBottom: 0 },
   heroLabel: { ...theme.typography.sectionLabel, color: theme.colors.textMuted, marginBottom: 4 },
   heroPill: { marginTop: 10 },
   standingPill: {

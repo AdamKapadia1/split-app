@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { ActivityIndicator, AppState, Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { VelorMark, VelorWordmark } from '@/components/VelorBrand';
+import { VelorLogo, VelorSplash } from '@/components/VelorLogo';
 import { luxury } from '@/constants/theme';
 import {
   isBiometricAvailable,
@@ -75,13 +75,7 @@ export function AppLockGate({ active, userId, children, onReady }: AppLockGatePr
   }, [active]);
 
   if (!active) return children;
-  if (!checked) {
-    return (
-      <View style={styles.canvas}>
-        <ActivityIndicator color="#F7F8FA" />
-      </View>
-    );
-  }
+  if (!checked) return <VelorSplash />;
   if (!locked) return children;
   return <VelorLockScreen userId={userId} />;
 }
@@ -132,11 +126,7 @@ function VelorLockScreen({ userId }: { userId: string | null }) {
   return (
     <View style={[styles.canvas, { paddingTop: insets.top, paddingBottom: Math.max(insets.bottom, 24) }]}>
       <View style={styles.center}>
-        <View style={styles.monogram}>
-          <VelorMark size="small" />
-          <Text style={styles.dot}>·</Text>
-          <VelorWordmark tracking="header" />
-        </View>
+        <VelorLogo size="md" />
         <Text style={styles.privacy}>Balance hidden</Text>
         <Text style={styles.mask}>£••••</Text>
         {notice ? <Text style={styles.notice}>{notice}</Text> : null}
@@ -171,7 +161,7 @@ function VelorLockScreen({ userId }: { userId: string | null }) {
 const styles = StyleSheet.create({
   canvas: {
     flex: 1,
-    backgroundColor: '#050609',
+    backgroundColor: '#060914',
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: 28,
@@ -179,17 +169,6 @@ const styles = StyleSheet.create({
   center: {
     alignItems: 'center',
     marginBottom: 48,
-  },
-  monogram: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-  },
-  dot: {
-    color: 'rgba(255,255,255,0.45)',
-    fontSize: 16,
-    lineHeight: 20,
-    fontWeight: '500',
   },
   privacy: {
     marginTop: 28,

@@ -1,73 +1,62 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
-  <defs>
-    <linearGradient id="leftArmGrad" x1="240" y1="242" x2="512" y2="824" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF"/>
-      <stop offset="48%" stop-color="#F1F3FC"/>
-      <stop offset="82%" stop-color="#DCE0F4"/>
-      <stop offset="100%" stop-color="#C8CEEB"/>
-    </linearGradient>
-    <linearGradient id="rightArmGrad" x1="784" y1="242" x2="512" y2="824" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#969CFF"/>
-      <stop offset="45%" stop-color="#787FF7"/>
-      <stop offset="80%" stop-color="#5E65E6"/>
-      <stop offset="100%" stop-color="#4D53D4"/>
-    </linearGradient>
-    <linearGradient id="leftBevel" x1="504" y1="0" x2="512" y2="0" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#B0B8DE" stop-opacity="0"/>
-      <stop offset="100%" stop-color="#B0B8DE" stop-opacity="0.32"/>
-    </linearGradient>
-    <linearGradient id="foldShadow" x1="512" y1="0" x2="530" y2="0" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#181A4D" stop-opacity="0.52"/>
-      <stop offset="35%" stop-color="#222566" stop-opacity="0.22"/>
-      <stop offset="100%" stop-color="#222566" stop-opacity="0"/>
-    </linearGradient>
-    <radialGradient id="bgGlow" cx="512" cy="526" r="430" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#25275C" stop-opacity="0.62"/>
-      <stop offset="38%" stop-color="#151638" stop-opacity="0.38"/>
-      <stop offset="72%" stop-color="#0A0A16" stop-opacity="0.12"/>
-      <stop offset="100%" stop-color="#07070C" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="topLift" x1="0" y1="0" x2="0" y2="360" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#14152B" stop-opacity="0.18"/>
-      <stop offset="100%" stop-color="#14152B" stop-opacity="0"/>
-    </linearGradient>
-    <radialGradient id="vignette" cx="512" cy="512" r="720" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#030306" stop-opacity="0"/>
-      <stop offset="70%" stop-color="#030306" stop-opacity="0"/>
-      <stop offset="100%" stop-color="#030306" stop-opacity="0.45"/>
-    </radialGradient>
-    <filter id="vElevation" filterUnits="objectBoundingBox" x="-25%" y="-25%" width="150%" height="150%" color-interpolation-filters="sRGB">
-      <feDropShadow dx="0" dy="26" stdDeviation="30" flood-color="#000000" flood-opacity="0.70"/>
-      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#04040A" flood-opacity="0.55"/>
-    </filter>
-    <filter id="rimSoft" filterUnits="userSpaceOnUse" x="-40" y="-40" width="1104" height="1104" color-interpolation-filters="sRGB">
-      <feGaussianBlur stdDeviation="1"/>
-    </filter>
-    <clipPath id="clipLeft" clipPathUnits="userSpaceOnUse">
-      <path d="M 244.62,242 L 331.44,242 Q 340,242 343.9,249.62 L 512,578 L 512,816.55 Q 508.29,816.55 506.63,813.22 L 232.09,262.24 Q 222,242 244.62,242 Z"/>
-    </clipPath>
-    <clipPath id="clipRight" clipPathUnits="userSpaceOnUse">
-      <path d="M 779.38,242 L 692.56,242 Q 684,242 680.1,249.62 L 512,578 L 512,816.55 Q 515.71,816.55 517.37,813.22 L 791.91,262.24 Q 802,242 779.38,242 Z"/>
-    </clipPath>
-  </defs>
-  <g id="layer1">
-    <rect x="0" y="0" width="1024" height="1024" fill="#07070C" shape-rendering="crispEdges"/>
-    <rect x="0" y="0" width="1024" height="1024" fill="url(#bgGlow)"/>
-    <rect x="0" y="0" width="1024" height="1024" fill="url(#topLift)"/>
-    <rect x="0" y="0" width="1024" height="1024" fill="url(#vignette)"/>
-  </g>
-  <g id="splitV" filter="url(#vElevation)">
-    <path id="leftArm" d="M 244.62,242 L 331.44,242 Q 340,242 343.9,249.62 L 512,578 L 512,816.55 Q 508.29,816.55 506.63,813.22 L 232.09,262.24 Q 222,242 244.62,242 Z" fill="url(#leftArmGrad)"/>
-    <path id="rightArm" d="M 779.38,242 L 692.56,242 Q 684,242 680.1,249.62 L 512,578 L 512,816.55 Q 515.71,816.55 517.37,813.22 L 791.91,262.24 Q 802,242 779.38,242 Z" fill="url(#rightArmGrad)"/>
-  </g>
-  <g id="leftFinish" clip-path="url(#clipLeft)">
-    <path d="M 343.9,249.62 Q 340,242 331.44,242 L 244.62,242 Q 222,242 232.09,262.24 L 506.63,813.22" fill="none" stroke="#FFFFFF" stroke-opacity="0.85" stroke-width="3" stroke-linecap="butt" stroke-linejoin="round" filter="url(#rimSoft)"/>
-    <rect x="504" y="0" width="8" height="1024" fill="url(#leftBevel)"/>
-    <line x1="511.25" y1="578" x2="511.25" y2="822" stroke="#FFFFFF" stroke-opacity="0.55" stroke-width="1.5" stroke-linecap="butt"/>
-  </g>
-  <g id="rightFinish" clip-path="url(#clipRight)">
-    <path d="M 680.1,249.62 Q 684,242 692.56,242 L 779.38,242 Q 802,242 791.91,262.24 L 517.37,813.22" fill="none" stroke="#C4C8FF" stroke-opacity="0.70" stroke-width="3" stroke-linecap="butt" stroke-linejoin="round" filter="url(#rimSoft)"/>
-    <rect x="512" y="578" width="18" height="246" fill="url(#foldShadow)"/>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+<rect width="1024" height="1024" fill="#060914"/>
+<radialGradient id="depth" cx="512" cy="448" r="700" gradientUnits="userSpaceOnUse">
+  <stop offset="0%" stop-color="#12182E"/>
+  <stop offset="42%" stop-color="#0B1024"/>
+  <stop offset="100%" stop-color="#060914"/>
+</radialGradient>
+<rect width="1024" height="1024" fill="url(#depth)"/>
+<radialGradient id="iris" cx="512" cy="527.36" r="280" gradientUnits="userSpaceOnUse">
+  <stop offset="0%" stop-color="#8B5CF6" stop-opacity="0.22"/>
+  <stop offset="100%" stop-color="#8B5CF6" stop-opacity="0"/>
+</radialGradient>
+<rect width="1024" height="1024" fill="url(#iris)"/><filter id="halo" x="-80%" y="-80%" width="260%" height="260%" color-interpolation-filters="sRGB">
+  <feGaussianBlur stdDeviation="16"/>
+</filter>
+<g filter="url(#halo)" opacity="0.5"><svg x="225.27999999999997" y="264.53333333333336" width="573.44" height="525.6533333333333" viewBox="0 0 120 110"><defs>
+  <clipPath id="glowClip"><path d="M 16 10 H 31 Q 35.5 10 37.6 14 L 58.2 55.8 Q 60 59.4 61.8 55.8 L 82.4 14 Q 84.5 10 89 10 H 104 Q 111.6 10 108.2 16.4 L 69.6 88 Q 60 105.8 50.4 88 L 11.8 16.4 Q 8.4 10 16 10 Z"/></clipPath>
+  <linearGradient id="glowLeft" x1="18" y1="10" x2="62" y2="96" gradientUnits="userSpaceOnUse">
+    <stop offset="0%" stop-color="#D946EF"/>
+    <stop offset="45%" stop-color="#9333EA"/>
+    <stop offset="100%" stop-color="#5B4BFF"/>
+  </linearGradient>
+  <linearGradient id="glowRight" x1="102" y1="10" x2="54" y2="96" gradientUnits="userSpaceOnUse">
+    <stop offset="0%" stop-color="#22D3EE"/>
+    <stop offset="38%" stop-color="#38BDF8"/>
+    <stop offset="75%" stop-color="#4F46E5"/>
+    <stop offset="100%" stop-color="#5B4BFF"/>
+  </linearGradient>
+  <linearGradient id="glowCrease" x1="62" y1="58" x2="46" y2="74" gradientUnits="userSpaceOnUse">
+    <stop offset="0%" stop-color="#1E1B4B" stop-opacity="0.42"/>
+    <stop offset="100%" stop-color="#1E1B4B" stop-opacity="0"/>
+  </linearGradient>
+</defs>
+<g clip-path="url(#glowClip)">
+  <rect x="0" y="0" width="120" height="110" fill="url(#glowLeft)"/>
+  <path d="M 58 55 L 44 84 L 56 96 L 68 62 Z" fill="url(#glowCrease)"/>
+  <path d="M 82.4 8 H 116 V 108 H 46 L 48.2 83 L 60 58.5 Z" fill="url(#glowRight)"/>
+</g></svg></g><svg x="225.27999999999997" y="264.53333333333336" width="573.44" height="525.6533333333333" viewBox="0 0 120 110"><defs>
+  <clipPath id="markClip"><path d="M 16 10 H 31 Q 35.5 10 37.6 14 L 58.2 55.8 Q 60 59.4 61.8 55.8 L 82.4 14 Q 84.5 10 89 10 H 104 Q 111.6 10 108.2 16.4 L 69.6 88 Q 60 105.8 50.4 88 L 11.8 16.4 Q 8.4 10 16 10 Z"/></clipPath>
+  <linearGradient id="markLeft" x1="18" y1="10" x2="62" y2="96" gradientUnits="userSpaceOnUse">
+    <stop offset="0%" stop-color="#D946EF"/>
+    <stop offset="45%" stop-color="#9333EA"/>
+    <stop offset="100%" stop-color="#5B4BFF"/>
+  </linearGradient>
+  <linearGradient id="markRight" x1="102" y1="10" x2="54" y2="96" gradientUnits="userSpaceOnUse">
+    <stop offset="0%" stop-color="#22D3EE"/>
+    <stop offset="38%" stop-color="#38BDF8"/>
+    <stop offset="75%" stop-color="#4F46E5"/>
+    <stop offset="100%" stop-color="#5B4BFF"/>
+  </linearGradient>
+  <linearGradient id="markCrease" x1="62" y1="58" x2="46" y2="74" gradientUnits="userSpaceOnUse">
+    <stop offset="0%" stop-color="#1E1B4B" stop-opacity="0.42"/>
+    <stop offset="100%" stop-color="#1E1B4B" stop-opacity="0"/>
+  </linearGradient>
+</defs>
+<g clip-path="url(#markClip)">
+  <rect x="0" y="0" width="120" height="110" fill="url(#markLeft)"/>
+  <path d="M 58 55 L 44 84 L 56 96 L 68 62 Z" fill="url(#markCrease)"/>
+  <path d="M 82.4 8 H 116 V 108 H 46 L 48.2 83 L 60 58.5 Z" fill="url(#markRight)"/>
+</g></svg>
 </svg>

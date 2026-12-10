@@ -10,7 +10,7 @@ import { AccountSettingsSheet } from '@/components/AccountSettingsSheet';
 import { AmbientScreenBackground } from '@/components/AmbientScreenBackground';
 import { AvatarBadge } from '@/components/AvatarBadge';
 import { GlossyButton } from '@/components/GlossyButton';
-import { GroupIconTile } from '@/components/CategoryIconTile';
+import { GroupCategoryIcon } from '@/components/GroupCategoryIcon';
 import { MoneyText } from '@/components/MoneyText';
 import { Skeleton } from '@/components/skeleton';
 import { SmokedGlassCard } from '@/components/SmokedGlassCard';
@@ -350,7 +350,7 @@ export default function GroupsScreen() {
                     style={isSyncing ? styles.rowSyncing : undefined}
                     contentStyle={styles.groupCard}
                   >
-                    <GroupIconTile id={item.id} name={item.name} />
+                    <GroupCategoryIcon name={item.name} seed={item.id} size={46} />
                     <View style={styles.copy}>
                       <Text style={styles.groupName} numberOfLines={1} ellipsizeMode="tail">{item.name}</Text>
                       {isSyncing ? (
