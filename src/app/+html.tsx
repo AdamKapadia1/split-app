@@ -28,7 +28,13 @@ export default function Root({ children }: PropsWithChildren) {
         <meta property="og:type" content="website" />
         <meta property="og:url" content={origin} />
         <meta property="og:site_name" content={APP_NAME} />
-        <meta name="twitter:card" content="summary" />
+        <meta property="og:image" content={`${origin}/assets/velor-logo.png`} />
+        <meta property="og:image:width" content="1024" />
+        <meta property="og:image:height" content="1024" />
+        <link rel="icon" href="/assets/velor-logo.png" />
+        <link rel="apple-touch-icon" href="/assets/velor-logo.png" />
+        <meta name="twitter:card" content="summary_large_image" />
+        <meta name="twitter:image" content={`${origin}/assets/velor-logo.png`} />
         <meta name="twitter:title" content={APP_NAME} />
         <meta name="twitter:description" content={APP_TAGLINE} />
         <ScrollViewStyleReset />

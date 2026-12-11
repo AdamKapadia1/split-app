@@ -4,6 +4,7 @@ import { useLocalSearchParams } from 'expo-router';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Image,
   Linking,
   Platform,
   Pressable,
@@ -20,6 +21,12 @@ import { APP_NAME, APP_TAGLINE } from '@/constants/brand';
 import { luxury } from '@/constants/theme';
 import { useWebSplitRealtime, type WebRefreshReason } from '@/hooks/useWebSplitRealtime';
 import { getWebBaseUrl } from '@/lib/url';
+
+const WEB_LOGO_PATH = '/assets/velor-logo.png';
+
+function webLogoUrl() {
+  return `${getWebBaseUrl().replace(/\/$/, '')}${WEB_LOGO_PATH}`;
+}
 import {
   billShareService,
   shareBillUrl,
@@ -730,11 +737,21 @@ export default function SharedSplitScreen() {
           <meta property="og:type" content="website" />
           <meta property="og:site_name" content={APP_NAME} />
           <meta property="og:url" content={usableToken ? shareBillUrl(token) : getWebBaseUrl()} />
+          <meta property="og:image" content={webLogoUrl()} />
+          <meta property="og:image:width" content="1024" />
+          <meta property="og:image:height" content="1024" />
+          <meta name="twitter:image" content={webLogoUrl()} />
+          <link rel="icon" href={WEB_LOGO_PATH} />
+          <link rel="apple-touch-icon" href={WEB_LOGO_PATH} />
         </Head>
       ) : null}
       <View style={[styles.column, { paddingTop: Math.max(insets.top, 12), paddingBottom: Math.max(insets.bottom, 16) }]}>
         <View style={styles.brandRow}>
-          <VelorBrand variant="header" />
+          {Platform.OS === 'web' ? (
+            <Image accessibilityLabel="Velor" source={{ uri: WEB_LOGO_PATH }} style={styles.brandLogo} />
+          ) : (
+            <VelorBrand variant="header" />
+          )}
           <View style={styles.guestPill}>
             <Text style={styles.guestPillText}>No-account guest split</Text>
           </View>
@@ -1072,7 +1089,10 @@ export default function SharedSplitScreen() {
             </View>
 
             <View style={styles.footer}>
-              <Text style={styles.footerText}>Splitting bills in York or with housemates? Scan UK receipts in seconds with Velor.</Text>
+              {Platform.OS === 'web' ? (
+                <Image accessibilityLabel="Velor" source={{ uri: WEB_LOGO_PATH }} style={styles.brandLogo} />
+              ) : null}
+              <Text style={styles.footerText}>Splitting bills with friends or housemates?</Text>
             </View>
           </ScrollView>
         ) : null}
@@ -1634,6 +1654,7 @@ const styles = StyleSheet.create({
   returnPrimaryText: { color: '#09090B', fontSize: 16, fontWeight: '700' },
   returnSecondary: { color: '#A1A1AA', fontSize: 14, fontWeight: '600', textAlign: 'center', paddingVertical: 6 },
   returnError: { color: '#C4C8D4', fontSize: 13, lineHeight: 18 },
+  brandLogo: { width: 28, height: 28 },
   footer: {
     borderRadius: 18,
     borderWidth: StyleSheet.hairlineWidth,
