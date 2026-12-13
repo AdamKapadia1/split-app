@@ -1,6 +1,7 @@
 import Head from 'expo-router/head';
 import * as Clipboard from 'expo-clipboard';
 import { useLocalSearchParams } from 'expo-router';
+import { Ionicons } from '@expo/vector-icons';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -1146,6 +1147,10 @@ function PayoutBlock({
   return (
     <View style={styles.payout}>
       <Text style={styles.railLabel}>Pay {ownerName}</Text>
+      <View style={styles.trustNotice}>
+        <Ionicons name="shield-checkmark-outline" size={14} color="#71717A" />
+        <Text style={styles.trustNoticeText}>Direct bank payment — you pay directly in your own banking app. Velor never asks for your card details or bank login.</Text>
+      </View>
       {rails.monzo ? (
         <>
           <Pressable accessibilityRole="link" accessibilityLabel={`Pay ${amountLabel} with Monzo`} onPress={() => onOpen(rails.monzo!.url, 'Monzo')} style={styles.primaryButton}>
@@ -1552,6 +1557,8 @@ const styles = StyleSheet.create({
   rowValue: { color: '#FAFAFA', fontSize: 14, fontVariant: ['tabular-nums'] },
   rowStrong: { color: '#FAFAFA', fontSize: 18, fontWeight: '700' },
   payout: { gap: 8 },
+  trustNotice: { flexDirection: 'row', alignItems: 'flex-start', gap: 6 },
+  trustNoticeText: { flex: 1, color: '#71717A', fontSize: 12, lineHeight: 16 },
   railLabel: { color: '#FAFAFA', fontSize: 13, fontWeight: '700' },
   bankCard: {
     borderRadius: 14,
